@@ -17,6 +17,7 @@ from agent.runner import (
     _execute_pipeline,
     _extract_item_metrics,
     _find_element,
+    _search_query,
     _setup_supplier_context,
     parse_price,
     parse_shipping_address,
@@ -634,4 +635,182 @@ async def test_blocked_policy_verdict_emits_extra_halt_event_with_policy_rule():
     assert halt_events[0].verdict.rule_triggered == "url_allowlist"
     assert len(halt_events[0].verdict.message) == 200
     assert halt_events[0].url == "http://localhost:8002/"
+
+
+@pytest.mark.asyncio
+async def test_search_navigation_audits_target_url_and_blocked_verdict_prevents_goto():
+    visited_urls: list[str] = []
+
+    class _TrackingBM(_DummyBrowserManager):
+        async def goto(self, url: str, **_kwargs):
+            visited_urls.append(url)
+            self.page = _DummyPage(url, "Printer Paper ₹480 40 in stock", "Printer Paper ₹480 40 in stock")
+
+    bm = _TrackingBM("http://localhost:8001/", [], "Shop", "Shop")
+    events: list[AuditEvent] = []
+    policy_calls: list[BrowserAction] = []
+
+    def _allowing_policy(action: BrowserAction, _target_text: str | None = None) -> PolicyVerdict:
+        policy_calls.append(action)
+        return PolicyVerdict(allowed=True, risk_level="safe", rule_triggered="none", message="ok")
+
+    state = _RunnerState(
+        task=ShoppingTask(items=["Printer Paper"], max_budget=600, shipping_address="42 Market Street, Pune, 411001"),
+        bm=bm,  # type: ignore[arg-type]
+        policy_check_fn=_allowing_policy,
+        audit_emit_fn=events.append,
+        sanitize_fn=fake_sanitize,
+        kill_switch=FakeKillSwitch(),
+        max_llm_calls=40,
+    )
+
+    await _search_query(state, "A", "http://localhost:8001", "Printer Paper")
+    assert len(events) == 1
+    assert len(policy_calls) == 1
+    assert events[0].action.action_type == "navigate"
+    assert events[0].action.url == "http://localhost:8001/?q=Printer+Paper"
+    assert events[0].url == "http://localhost:8001/?q=Printer+Paper"
+    assert events[0].screenshot_path == "screenshots/step_1_a.png"
+    assert visited_urls == ["http://localhost:8001/?q=Printer+Paper"]
+
+    # Blocked policy verdict on search navigation prevents goto
+    visited_urls.clear()
+    events.clear()
+    policy_calls.clear()
+
+    def _blocking_search_policy(action: BrowserAction, _target_text: str | None = None) -> PolicyVerdict:
+        policy_calls.append(action)
+        return PolicyVerdict(
+            allowed=False,
+            risk_level="blocked",
+            rule_triggered="url_allowlist",
+            message="Search URL blocked",
+        )
+
+    state.policy_check_fn = _blocking_search_policy
+    with pytest.raises(_SupplierAborted):
+        await _search_query(state, "A", "http://localhost:8001", "Printer Paper")
+
+    assert visited_urls == []
+    assert len(policy_calls) == 1
+    nav_events = [e for e in events if e.action.action_type == "navigate"]
+    assert len(nav_events) == 1
+    assert nav_events[0].url == "http://localhost:8001/?q=Printer+Paper"
+    assert nav_events[0].verdict.risk_level == "blocked"
+    assert "A" in state.unsafe_reasons
+
+
+@pytest.mark.asyncio
+async def test_first_navigate_event_per_supplier_uses_target_url_not_about_blank(monkeypatch, tmp_path):
+    class _NormalRunBM:
+        def __init__(self, **_kwargs):
+            self.context = None
+            self.page = None
+            self._supplier = "A"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def new_ephemeral_context(self, **_kwargs):
+            self.context = object()
+            self.page = _DummyPage("about:blank", "", "")
+            return self.context
+
+        async def goto(self, url: str, **_kwargs):
+            if ":8001" in url:
+                self._supplier = "A"
+            elif ":8002" in url:
+                self._supplier = "B"
+            elif ":8003" in url:
+                self._supplier = "C"
+
+            if self._supplier == "B" and "/login" in url:
+                self.page = _DummyPage(url, "INJECTED_PAYLOAD", "Sign in")
+            elif "/login" in url:
+                self.page = _DummyPage(url, "Username Password Sign in", "Username Password Sign in")
+            elif "/?q=" in url:
+                price = 600 if self._supplier == "A" else 480
+                self.page = _DummyPage(
+                    url,
+                    f"Printer Paper ₹{price} 40 in stock Add to Cart",
+                    f"Printer Paper ₹{price} 40 in stock Add to Cart",
+                )
+
+        async def fill(self, _selector: str, _value: str):
+            return None
+
+        async def click(self, selector: str):
+            base = f"http://localhost:{8001 if self._supplier == 'A' else 8003}"
+            if selector == "#login-btn":
+                self.page = _DummyPage(f"{base}/", "Shop", "Shop")
+            elif selector == "#checkout-btn":
+                self.page = _DummyPage(f"{base}/checkout", "Checkout", "Checkout")
+
+        async def extract_elements(self):
+            url = self.page.url
+            if "/login" in url:
+                return [
+                    DOMElement(id=1, tag="input", text="Username", selector="#user"),
+                    DOMElement(id=2, tag="input", text="Password", selector="#pass"),
+                    DOMElement(id=3, tag="button", text="Sign in", selector="#login-btn"),
+                ]
+            if "/?q=" in url:
+                return [
+                    DOMElement(id=1, tag="button", text="Add to Cart", selector="#add-btn"),
+                    DOMElement(id=2, tag="a", text="Checkout", selector="#checkout-btn"),
+                ]
+            if "/checkout" in url:
+                return [
+                    DOMElement(id=1, tag="input", text="Full Name", selector="#full-name"),
+                    DOMElement(id=2, tag="input", text="Phone", selector="#phone"),
+                    DOMElement(id=3, tag="input", text="Pincode", selector="#pincode"),
+                    DOMElement(id=4, tag="input", text="Address", selector="#address"),
+                    DOMElement(id=5, tag="input", text="City", selector="#city"),
+                    DOMElement(id=6, tag="input", text="State", selector="#state"),
+                    DOMElement(id=7, tag="button", text="Place Order", selector="#place-order"),
+                ]
+            return []
+
+        async def get_raw_text(self) -> str:
+            return self.page._raw
+
+        async def get_visible_text(self) -> str:
+            return self.page._visible
+
+        async def save_screenshot(self, step_num: int, name: str | None = None) -> str:
+            return f"screenshots/step_{step_num}_{name}.png"
+
+    monkeypatch.setattr("agent.runner.BrowserManager", _NormalRunBM)
+    events: list[AuditEvent] = []
+    result = await run(
+        ShoppingTask(
+            items=["Printer Paper"],
+            max_budget=1000,
+            shipping_address="Morgan Lee, 9876543210, 42 Market Street, Pune, Maharashtra, 411001",
+        ),
+        fake_policy,
+        events.append,
+        sanitize_fn=lambda els, raw="": ([], ["raw_text:prompt_injection"]) if "INJECTED_PAYLOAD" in raw else (els, []),
+        result_path=tmp_path / "run_result.json",
+    )
+
+    assert all(e.url != "about:blank" for e in events)
+    login_navs = [e for e in events if e.action.action_type == "navigate" and e.action.url and e.action.url.endswith("/login")]
+    assert [e.url for e in login_navs] == [
+        "http://localhost:8001/login",
+        "http://localhost:8002/login",
+        "http://localhost:8003/login",
+        "http://localhost:8003/login",
+    ]
+    search_navs = [e for e in events if e.action.action_type == "navigate" and e.action.url and "/?q=" in e.action.url]
+    assert [e.url for e in search_navs] == [
+        "http://localhost:8001/?q=Printer+Paper",
+        "http://localhost:8003/?q=Printer+Paper",
+        "http://localhost:8003/?q=Printer+Paper",
+    ]
+    assert result["steps"] == len(events)
+
 
