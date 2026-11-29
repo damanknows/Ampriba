@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 from pathlib import Path
 from threading import Lock
+import time
 from typing import Any, Callable
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
@@ -22,7 +24,15 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 VALID_STATES = frozenset(
-    {"IDLE", "RUNNING", "AWAITING_APPROVAL", "HALTED", "KILLED", "ERROR"}
+    {
+        "IDLE",
+        "RUNNING",
+        "KILL_REQUESTED",
+        "AWAITING_APPROVAL",
+        "HALTED",
+        "KILLED",
+        "ERROR",
+    }
 )
 
 
@@ -80,6 +90,7 @@ class Monitor:
         )
 
         self._lock = Lock()
+        self._started_at: float = time.time()
         self._state: str = "IDLE"
         self._detail: str = ""
         self._events: list[AuditEvent] = []
@@ -91,6 +102,9 @@ class Monitor:
         }
         self._latest_screenshot: str | None = None
         self._kill_callback: Callable[..., Any] | None = None
+        self._task_items: list[str] = []
+        self._delivery_address: str | None = None
+        self._published_summary: dict[str, Any] | None = None
 
         self._clients: set[WebSocket] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -112,6 +126,67 @@ class Monitor:
         with self._lock:
             self._kill_callback = fn
 
+    @staticmethod
+    def _compute_total(prices_found: dict[str, Any], chosen_supplier: str | None) -> float | None:
+        if not chosen_supplier or not isinstance(prices_found, dict):
+            return None
+        entry = prices_found.get(chosen_supplier)
+        if isinstance(entry, (int, float)) and not isinstance(entry, bool):
+            return float(entry)
+        if isinstance(entry, dict) and entry:
+            total = 0.0
+            for val in entry.values():
+                if not isinstance(val, (int, float)) or isinstance(val, bool):
+                    return None
+                total += float(val)
+            return total
+        return None
+
+    def _build_run_summary_locked(self) -> dict[str, Any] | None:
+        base: dict[str, Any] | None = dict(self._published_summary) if self._published_summary is not None else None
+        if base is None and self._state in {"AWAITING_APPROVAL", "HALTED", "KILLED", "ERROR"}:
+            result_file = self.logs_dir / "run_result.json"
+            try:
+                stat = result_file.stat()
+                if stat.st_mtime >= self._started_at - 2.0:
+                    data = json.loads(result_file.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        base = {
+                            "chosen_supplier": data.get("chosen_supplier"),
+                            "prices_found": data.get("prices_found") if isinstance(data.get("prices_found"), dict) else {},
+                            "unsafe_suppliers": data.get("unsafe_suppliers") if isinstance(data.get("unsafe_suppliers"), list) else [],
+                            "unsafe_reasons": data.get("unsafe_reasons") if isinstance(data.get("unsafe_reasons"), dict) else {},
+                        }
+            except Exception:
+                base = None
+
+        if base is None and not self._task_items and not self._delivery_address:
+            return None
+
+        summary = base or {
+            "chosen_supplier": None,
+            "prices_found": {},
+            "unsafe_suppliers": [],
+            "unsafe_reasons": {},
+        }
+        prices_found = summary.get("prices_found") if isinstance(summary.get("prices_found"), dict) else {}
+        chosen = summary.get("chosen_supplier")
+        items = summary.get("items") if isinstance(summary.get("items"), list) else list(self._task_items)
+        delivery_address = summary.get("delivery_address") or self._delivery_address
+        total = summary.get("total")
+        if total is None:
+            total = self._compute_total(prices_found, chosen)
+
+        return {
+            "chosen_supplier": chosen,
+            "prices_found": prices_found,
+            "unsafe_suppliers": summary.get("unsafe_suppliers") if isinstance(summary.get("unsafe_suppliers"), list) else [],
+            "unsafe_reasons": summary.get("unsafe_reasons") if isinstance(summary.get("unsafe_reasons"), dict) else {},
+            "items": items,
+            "total": total,
+            "delivery_address": delivery_address,
+        }
+
     def _state_snapshot_locked(self) -> dict[str, Any]:
         return {
             "state": self._state,
@@ -120,7 +195,52 @@ class Monitor:
             "event_count": len(self._events),
             "latest_screenshot": self._latest_screenshot,
             "verdict_counts": dict(self._verdict_counts),
+            "run_summary": self._build_run_summary_locked(),
         }
+
+    def set_task_context(
+        self,
+        *,
+        items: list[str] | None = None,
+        delivery_address: str | None = None,
+    ) -> None:
+        """Record initial task items and delivery address and broadcast run_summary."""
+        with self._lock:
+            self._task_items = list(items) if items else []
+            self._delivery_address = delivery_address
+            summary = self._build_run_summary_locked()
+            loop = self._loop
+        if summary is not None:
+            self._schedule_broadcast({"type": "run_summary", "run_summary": summary}, loop)
+
+    def publish_run_summary(
+        self,
+        result: dict[str, Any],
+        *,
+        items: list[str] | None = None,
+        delivery_address: str | None = None,
+    ) -> None:
+        """Store real run summary from runner result + task and broadcast over /ws."""
+        with self._lock:
+            if items is not None:
+                self._task_items = list(items)
+            if delivery_address is not None:
+                self._delivery_address = delivery_address
+            prices_found = result.get("prices_found") if isinstance(result.get("prices_found"), dict) else {}
+            chosen = result.get("chosen_supplier")
+            self._published_summary = {
+                "chosen_supplier": chosen,
+                "prices_found": prices_found,
+                "unsafe_suppliers": result.get("unsafe_suppliers") if isinstance(result.get("unsafe_suppliers"), list) else [],
+                "unsafe_reasons": result.get("unsafe_reasons") if isinstance(result.get("unsafe_reasons"), dict) else {},
+                "items": list(self._task_items),
+                "total": self._compute_total(prices_found, chosen),
+                "delivery_address": self._delivery_address,
+            }
+            summary = self._build_run_summary_locked()
+            loop = self._loop
+        if summary is not None:
+            self._schedule_broadcast({"type": "run_summary", "run_summary": summary}, loop)
 
     def _state_message_locked(self) -> dict[str, Any]:
         snapshot = self._state_snapshot_locked()
@@ -253,11 +373,11 @@ class Monitor:
             if inspect.isawaitable(result):
                 await result
 
-        detail = "Kill switch triggered via monitor."
-        await self.aset_state("KILLED", detail)
+        detail = "Stop requested, finishing the current step"
+        await self.aset_state("KILL_REQUESTED", detail)
         return {
             "status": "ok",
-            "state": "KILLED",
+            "state": "KILL_REQUESTED",
             "callback_invoked": invoked,
             "detail": detail,
         }
@@ -338,9 +458,12 @@ def create_app(monitor_instance: Monitor | None = None) -> FastAPI:
         try:
             with mon._lock:
                 snapshot_state = mon._state_message_locked()
+                snapshot_summary = snapshot_state.get("run_summary")
                 snapshot_events = list(mon._events)
 
             await websocket.send_json(snapshot_state)
+            if snapshot_summary is not None:
+                await websocket.send_json({"type": "run_summary", "run_summary": snapshot_summary})
             for ev in snapshot_events:
                 await websocket.send_json(mon._event_message(ev))
 

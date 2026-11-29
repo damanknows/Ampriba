@@ -304,6 +304,10 @@ async def main(
                 )
                 raise SystemExit(1)
             print(f"Live Monitor UI: http://127.0.0.1:{MONITOR_PORT} (or {MONITOR_URL})")
+            monitor.set_task_context(
+                items=task.items,
+                delivery_address=task.shipping_address,
+            )
             monitor.set_state(
                 "RUNNING",
                 f"Shopping for {', '.join(task.items)} (budget ₹{task.max_budget:,.0f})",
@@ -331,6 +335,11 @@ async def main(
                 await ks.abort(browser_handle)
 
         if monitor is not None:
+            monitor.publish_run_summary(
+                result,
+                items=task.items,
+                delivery_address=task.shipping_address,
+            )
             final_state, final_detail = _map_final_state(result, ks)
             monitor.set_state(final_state, final_detail)
 
