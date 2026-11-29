@@ -1,0 +1,951 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ampriba · Live Security Monitor</title>
+  <style>
+    :root {
+      --bg: #0b111b;
+      --panel: #121b2b;
+      --panel-alt: #172236;
+      --border: #25344d;
+      --text: #e6edf7;
+      --muted: #8fa3bf;
+      --green-bg: #123624;
+      --green-border: #237a4b;
+      --green-text: #6ee7a8;
+      --amber-bg: #3b2a0c;
+      --amber-border: #a16207;
+      --amber-text: #fcd34d;
+      --red-bg: #3d1419;
+      --red-border: #b91c1c;
+      --red-text: #fca5a5;
+      --blue-bg: #132a4a;
+      --blue-border: #2563eb;
+      --blue-text: #93c5fd;
+      --kill-bg: #dc2626;
+      --kill-hover: #b91c1c;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: #0f1726;
+      border-bottom: 1px solid var(--border);
+      padding: 14px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .brand-title {
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.2px;
+      margin: 0;
+    }
+
+    .ws-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      color: var(--muted);
+    }
+
+    .ws-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #64748b;
+    }
+
+    .ws-pill.connected .ws-dot {
+      background: #22c55e;
+    }
+
+    .ws-pill.reconnecting .ws-dot {
+      background: #f59e0b;
+    }
+
+    .ws-pill.disconnected {
+      background: var(--red-bg);
+      border-color: var(--red-border);
+      color: var(--red-text);
+    }
+
+    .ws-pill.disconnected .ws-dot {
+      background: #ef4444;
+    }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+
+    .state-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-weight: 700;
+      font-size: 13px;
+      letter-spacing: 0.4px;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      color: var(--text);
+      max-width: 100%;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+
+    .state-IDLE { background: var(--panel-alt); border-color: var(--border); color: var(--muted); }
+    .state-RUNNING { background: var(--blue-bg); border-color: var(--blue-border); color: var(--blue-text); }
+    .state-AWAITING_APPROVAL { background: var(--amber-bg); border-color: var(--amber-border); color: var(--amber-text); }
+    .state-HALTED { background: var(--amber-bg); border-color: var(--amber-border); color: var(--amber-text); }
+    .state-KILLED { background: var(--red-bg); border-color: var(--red-border); color: var(--red-text); }
+    .state-ERROR { background: var(--red-bg); border-color: var(--red-border); color: var(--red-text); }
+    .state-DISCONNECTED { background: var(--red-bg); border-color: var(--red-border); color: var(--red-text); }
+
+    .kill-btn {
+      appearance: none;
+      border: 2px solid #f87171;
+      background: var(--kill-bg);
+      color: #ffffff;
+      font: inherit;
+      font-size: 15px;
+      font-weight: 800;
+      letter-spacing: 0.6px;
+      padding: 12px 24px;
+      border-radius: 10px;
+      cursor: pointer;
+      box-shadow: 0 4px 18px rgba(220, 38, 38, 0.35);
+      transition: background 0.15s ease, transform 0.08s ease;
+    }
+
+    .kill-btn:hover:not(:disabled) {
+      background: var(--kill-hover);
+    }
+
+    .kill-btn:active:not(:disabled) {
+      transform: translateY(1px);
+    }
+
+    .kill-btn:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+      box-shadow: none;
+    }
+
+    .container {
+      max-width: 1400px;
+      margin: 0 auto;
+      padding: 20px 24px 36px;
+    }
+
+    .banner {
+      display: none;
+      padding: 14px 18px;
+      border-radius: 10px;
+      margin-bottom: 18px;
+      border: 1px solid var(--amber-border);
+      background: var(--amber-bg);
+      color: var(--amber-text);
+      font-weight: 600;
+    }
+
+    .banner.visible {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .banner-title {
+      font-size: 15px;
+      font-weight: 800;
+      margin-right: 8px;
+    }
+
+    .banner-detail {
+      font-weight: 400;
+      color: #fde68a;
+    }
+
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 20px;
+    }
+
+    .metric-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+      min-width: 0;
+    }
+
+    .metric-label {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.7px;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+
+    .metric-value {
+      font-size: 22px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+
+    .metric-value.metric-state {
+      font-size: clamp(13px, 1.25vw, 17px);
+      line-height: 1.3;
+    }
+
+    .metric-sub {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 4px;
+      word-break: break-word;
+    }
+
+    .metric-sub.disconnected-warn {
+      color: var(--red-text);
+      font-weight: 600;
+    }
+
+    .cost-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 6px;
+    }
+
+    .cost-input {
+      width: 110px;
+      padding: 5px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font: inherit;
+      font-size: 13px;
+    }
+
+    .cost-input:focus {
+      outline: 2px solid #3b82f6;
+      border-color: #3b82f6;
+    }
+
+    .workspace {
+      display: grid;
+      grid-template-columns: 1.35fr 1fr;
+      gap: 18px;
+      align-items: start;
+    }
+
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+
+    .panel-header {
+      padding: 13px 16px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel-alt);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .panel-title {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 700;
+      letter-spacing: 0.2px;
+    }
+
+    .panel-meta {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .timeline {
+      max-height: 68vh;
+      overflow-y: auto;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .empty-state {
+      text-align: center;
+      padding: 40px 16px;
+      color: var(--muted);
+      border: 1px dashed var(--border);
+      border-radius: 8px;
+    }
+
+    .step-card {
+      background: #0e1624;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .step-card.selected {
+      border-color: #60a5fa;
+    }
+
+    .step-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .step-id-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .step-num {
+      font-weight: 700;
+      font-size: 13px;
+      color: #cbd5e1;
+    }
+
+    .action-chip {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: #1b283f;
+      color: #bfdbfe;
+      border: 1px solid #2b3f63;
+    }
+
+    .verdict-badge {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.4px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid transparent;
+    }
+
+    .verdict-safe {
+      background: var(--green-bg);
+      border-color: var(--green-border);
+      color: var(--green-text);
+    }
+
+    .verdict-requires_approval {
+      background: var(--amber-bg);
+      border-color: var(--amber-border);
+      color: var(--amber-text);
+    }
+
+    .verdict-blocked {
+      background: var(--red-bg);
+      border-color: var(--red-border);
+      color: var(--red-text);
+    }
+
+    .step-time {
+      font-size: 11px;
+      color: var(--muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
+    .step-reason {
+      font-weight: 600;
+      color: var(--text);
+      word-break: break-word;
+    }
+
+    .step-url {
+      font-size: 12px;
+      color: #93c5fd;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      word-break: break-all;
+    }
+
+    .step-verdict-msg {
+      font-size: 12px;
+      color: var(--muted);
+      word-break: break-word;
+    }
+
+    .step-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12px;
+      color: var(--muted);
+      flex-wrap: wrap;
+    }
+
+    .mini-btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      color: var(--text);
+      font: inherit;
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+
+    .mini-btn:hover {
+      border-color: #60a5fa;
+    }
+
+    .screenshot-body {
+      padding: 14px;
+    }
+
+    .screenshot-frame {
+      width: 100%;
+      min-height: 280px;
+      background: #080d16;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+
+    .screenshot-frame img {
+      display: block;
+      max-width: 100%;
+      height: auto;
+    }
+
+    .screenshot-placeholder {
+      color: var(--muted);
+      font-size: 13px;
+      padding: 24px;
+      text-align: center;
+    }
+
+    .screenshot-caption {
+      margin-top: 10px;
+      font-size: 12px;
+      color: var(--muted);
+      word-break: break-all;
+    }
+
+    @media (max-width: 1080px) {
+      .metrics-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .workspace {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    @media (max-width: 600px) {
+      .metrics-grid {
+        grid-template-columns: 1fr;
+      }
+      .topbar {
+        padding: 12px 16px;
+      }
+      .container {
+        padding: 16px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1 class="brand-title">Ampriba Live Monitor</h1>
+      <span id="wsStatusPill" class="ws-pill">
+        <span class="ws-dot"></span>
+        <span id="wsStatusText">Connecting...</span>
+      </span>
+    </div>
+    <div class="controls">
+      <div id="stateBadge" class="state-badge state-IDLE">IDLE</div>
+      <button id="killBtn" class="kill-btn" type="button">KILL AGENT</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section id="approvalBanner" class="banner" role="alert">
+      <div>
+        <span class="banner-title">APPROVAL REQUIRED</span>
+        <span id="approvalDetail" class="banner-detail">Agent paused before an irreversible action. Review the latest step and screenshot before proceeding.</span>
+      </div>
+    </section>
+
+    <section class="metrics-grid">
+      <div class="metric-card">
+        <div class="metric-label">Total Steps</div>
+        <div id="stepCountVal" class="metric-value">0</div>
+        <div id="stateDetailText" class="metric-sub">Waiting for events</div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-label">Verdicts</div>
+        <div id="verdictSummaryVal" class="metric-value">0 / 0 / 0</div>
+        <div class="metric-sub">Safe / Approval / Blocked</div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-label">Tokens Used</div>
+        <div id="tokenCountVal" class="metric-value">0</div>
+        <div class="metric-sub">Cumulative session tokens</div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-label">Cost Estimate</div>
+        <div id="costEstimateVal" class="metric-value">—</div>
+        <div class="cost-row">
+          <label for="pricePer1kInput" class="metric-sub">$/1K:</label>
+          <input id="pricePer1kInput" class="cost-input" type="text" inputmode="decimal" placeholder="e.g. 0.002" value="">
+        </div>
+      </div>
+      <div class="metric-card">
+        <div class="metric-label">Run State</div>
+        <div id="runStateCardVal" class="metric-value metric-state">IDLE</div>
+        <div id="killFeedbackText" class="metric-sub">Kill switch ready</div>
+      </div>
+    </section>
+
+    <section class="workspace">
+      <div class="panel">
+        <div class="panel-header">
+          <h2 class="panel-title">Live Step Timeline</h2>
+          <span id="timelineMeta" class="panel-meta">0 events</span>
+        </div>
+        <div id="timeline" class="timeline">
+          <div id="emptyTimeline" class="empty-state">No audit events recorded yet.</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-header">
+          <h2 class="panel-title">Latest Screenshot</h2>
+          <button id="followLatestBtn" class="mini-btn" type="button">Follow Latest</button>
+        </div>
+        <div class="screenshot-body">
+          <div id="screenshotFrame" class="screenshot-frame">
+            <div id="screenshotPlaceholder" class="screenshot-placeholder">No screenshot captured yet.</div>
+          </div>
+          <div id="screenshotCaption" class="screenshot-caption">Waiting for screenshot...</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      "use strict";
+
+      const stateBadge = document.getElementById("stateBadge");
+      const runStateCardVal = document.getElementById("runStateCardVal");
+      const stateDetailText = document.getElementById("stateDetailText");
+      const approvalBanner = document.getElementById("approvalBanner");
+      const approvalDetail = document.getElementById("approvalDetail");
+      const killBtn = document.getElementById("killBtn");
+      const killFeedbackText = document.getElementById("killFeedbackText");
+      const wsStatusPill = document.getElementById("wsStatusPill");
+      const wsStatusText = document.getElementById("wsStatusText");
+
+      const stepCountVal = document.getElementById("stepCountVal");
+      const verdictSummaryVal = document.getElementById("verdictSummaryVal");
+      const tokenCountVal = document.getElementById("tokenCountVal");
+      const costEstimateVal = document.getElementById("costEstimateVal");
+      const pricePer1kInput = document.getElementById("pricePer1kInput");
+      const timeline = document.getElementById("timeline");
+      const timelineMeta = document.getElementById("timelineMeta");
+
+      const screenshotFrame = document.getElementById("screenshotFrame");
+      const screenshotCaption = document.getElementById("screenshotCaption");
+      const followLatestBtn = document.getElementById("followLatestBtn");
+
+      let currentState = "IDLE";
+      let lastServerState = "IDLE";
+      let lastServerDetail = "";
+      let wsConnected = false;
+      let totalTokens = 0;
+      let eventCount = 0;
+      let verdictCounts = { safe: 0, requires_approval: 0, blocked: 0 };
+      let latestScreenshotUrl = null;
+      let latestScreenshotLabel = "";
+      let followLatest = true;
+      let reconnectDelayMs = 600;
+      let ws = null;
+
+      function clearChildren(node) {
+        while (node.firstChild) {
+          node.removeChild(node.firstChild);
+        }
+      }
+
+      function toScreenshotUrl(path) {
+        if (!path) return null;
+        const normalized = String(path).replace(/\\/g, "/");
+        const parts = normalized.split("/");
+        const name = parts[parts.length - 1];
+        if (!name || name === "." || name === "..") return null;
+        return "/screenshots/" + encodeURIComponent(name);
+      }
+
+      function updateCostEstimate() {
+        const raw = pricePer1kInput.value.trim();
+        if (!raw) {
+          costEstimateVal.textContent = "—";
+          return;
+        }
+        const pricePer1k = Number(raw);
+        if (!Number.isFinite(pricePer1k) || pricePer1k < 0) {
+          costEstimateVal.textContent = "—";
+          return;
+        }
+        const est = (totalTokens / 1000) * pricePer1k;
+        costEstimateVal.textContent = est.toFixed(4);
+      }
+
+      function updateMetrics() {
+        stepCountVal.textContent = String(eventCount);
+        timelineMeta.textContent = eventCount === 1 ? "1 event" : eventCount + " events";
+        verdictSummaryVal.textContent =
+          verdictCounts.safe + " / " + verdictCounts.requires_approval + " / " + verdictCounts.blocked;
+        tokenCountVal.textContent = String(totalTokens);
+        updateCostEstimate();
+      }
+
+      function applyState(state, detail) {
+        const nextState = String(state || "IDLE").toUpperCase();
+        lastServerState = nextState;
+        lastServerDetail = detail || "";
+        if (!wsConnected) {
+          return;
+        }
+        currentState = nextState;
+        stateBadge.textContent = nextState;
+        stateBadge.className = "state-badge state-" + nextState;
+        runStateCardVal.textContent = nextState;
+        stateDetailText.textContent = lastServerDetail || "Active session state";
+
+        if (nextState === "AWAITING_APPROVAL") {
+          approvalBanner.classList.add("visible");
+          approvalDetail.textContent =
+            lastServerDetail || "Agent paused before an irreversible action. Review the latest step and screenshot.";
+        } else {
+          approvalBanner.classList.remove("visible");
+        }
+
+        if (nextState === "KILLED") {
+          killBtn.disabled = true;
+          killFeedbackText.className = "metric-sub";
+          killFeedbackText.textContent = lastServerDetail || "Kill switch triggered";
+        } else {
+          killBtn.disabled = false;
+          killFeedbackText.className = "metric-sub";
+          killFeedbackText.textContent = "Kill switch ready";
+        }
+      }
+
+      function showDisconnectedState() {
+        wsConnected = false;
+        setWsStatus("disconnected", "Disconnected");
+        stateBadge.textContent = "DISCONNECTED: kill switch unreachable";
+        stateBadge.className = "state-badge state-DISCONNECTED";
+        runStateCardVal.textContent = "DISCONNECTED: kill switch unreachable";
+        killBtn.disabled = true;
+        killFeedbackText.className = "metric-sub disconnected-warn";
+        killFeedbackText.textContent = "DISCONNECTED: kill switch unreachable";
+      }
+
+      function showScreenshot(url, caption) {
+        clearChildren(screenshotFrame);
+        if (!url || !url.startsWith("/screenshots/")) {
+          const placeholder = document.createElement("div");
+          placeholder.className = "screenshot-placeholder";
+          placeholder.textContent = "No screenshot captured yet.";
+          screenshotFrame.appendChild(placeholder);
+          screenshotCaption.textContent = "Waiting for screenshot...";
+          return;
+        }
+        const img = document.createElement("img");
+        img.src = url;
+        img.alt = caption || "Step screenshot";
+        screenshotFrame.appendChild(img);
+        screenshotCaption.textContent = caption || url;
+      }
+
+      function verdictLabel(riskLevel) {
+        if (riskLevel === "safe") return "SAFE";
+        if (riskLevel === "requires_approval") return "APPROVAL REQUIRED";
+        if (riskLevel === "blocked") return "BLOCKED";
+        return String(riskLevel || "UNKNOWN").toUpperCase();
+      }
+
+      function resetTimeline() {
+        eventCount = 0;
+        totalTokens = 0;
+        verdictCounts = { safe: 0, requires_approval: 0, blocked: 0 };
+        latestScreenshotUrl = null;
+        latestScreenshotLabel = "";
+        clearChildren(timeline);
+        const empty = document.createElement("div");
+        empty.id = "emptyTimeline";
+        empty.className = "empty-state";
+        empty.textContent = "No audit events recorded yet.";
+        timeline.appendChild(empty);
+        showScreenshot(null, "");
+        updateMetrics();
+      }
+
+      function appendEvent(ev, explicitShotUrl) {
+        if (!ev || typeof ev !== "object") return;
+        const emptyEl = document.getElementById("emptyTimeline");
+        if (emptyEl && emptyEl.parentNode === timeline) {
+          timeline.removeChild(emptyEl);
+        }
+
+        eventCount += 1;
+        const tokensUsed = Number(ev.tokens_used || 0);
+        if (Number.isFinite(tokensUsed) && tokensUsed > 0) {
+          totalTokens += tokensUsed;
+        }
+
+        const verdict = ev.verdict || {};
+        const riskLevel = String(verdict.risk_level || "safe");
+        if (Object.prototype.hasOwnProperty.call(verdictCounts, riskLevel)) {
+          verdictCounts[riskLevel] += 1;
+        }
+
+        const action = ev.action || {};
+        const card = document.createElement("article");
+        card.className = "step-card";
+
+        const top = document.createElement("div");
+        top.className = "step-top";
+
+        const idGroup = document.createElement("div");
+        idGroup.className = "step-id-group";
+
+        const stepNum = document.createElement("span");
+        stepNum.className = "step-num";
+        stepNum.textContent = "Step " + String(ev.step_num ?? eventCount);
+        idGroup.appendChild(stepNum);
+
+        const actionChip = document.createElement("span");
+        actionChip.className = "action-chip";
+        const actionSummary = [action.action_type || "unknown"];
+        if (action.selector) actionSummary.push(action.selector);
+        else if (action.url) actionSummary.push(action.url);
+        actionChip.textContent = actionSummary.join(" · ");
+        idGroup.appendChild(actionChip);
+
+        const badge = document.createElement("span");
+        badge.className = "verdict-badge verdict-" + riskLevel;
+        badge.textContent = verdictLabel(riskLevel);
+        idGroup.appendChild(badge);
+
+        const timeEl = document.createElement("span");
+        timeEl.className = "step-time";
+        timeEl.textContent = String(ev.timestamp || "");
+
+        top.appendChild(idGroup);
+        top.appendChild(timeEl);
+        card.appendChild(top);
+
+        const reasonEl = document.createElement("div");
+        reasonEl.className = "step-reason";
+        reasonEl.textContent = String(action.reason || "(no reason provided)");
+        card.appendChild(reasonEl);
+
+        const urlEl = document.createElement("div");
+        urlEl.className = "step-url";
+        urlEl.textContent = "URL: " + String(ev.url || "(none)");
+        card.appendChild(urlEl);
+
+        const verdictMsgEl = document.createElement("div");
+        verdictMsgEl.className = "step-verdict-msg";
+        verdictMsgEl.textContent =
+          "Rule [" + String(verdict.rule_triggered || "none") + "]: " + String(verdict.message || "");
+        card.appendChild(verdictMsgEl);
+
+        const footer = document.createElement("div");
+        footer.className = "step-footer";
+
+        const tokensSpan = document.createElement("span");
+        tokensSpan.textContent = "Tokens: " + String(tokensUsed);
+        footer.appendChild(tokensSpan);
+
+        const shotUrl = explicitShotUrl || toScreenshotUrl(ev.screenshot_path);
+        const shotLabel = "Step " + String(ev.step_num ?? eventCount) + " · " + String(ev.url || "");
+        if (shotUrl) {
+          const viewBtn = document.createElement("button");
+          viewBtn.type = "button";
+          viewBtn.className = "mini-btn";
+          viewBtn.textContent = "View screenshot";
+          viewBtn.addEventListener("click", function () {
+            followLatest = false;
+            showScreenshot(shotUrl, shotLabel);
+          });
+          footer.appendChild(viewBtn);
+
+          latestScreenshotUrl = shotUrl;
+          latestScreenshotLabel = shotLabel;
+          if (followLatest) {
+            showScreenshot(latestScreenshotUrl, latestScreenshotLabel);
+          }
+        }
+
+        card.appendChild(footer);
+        timeline.appendChild(card);
+        timeline.scrollTop = timeline.scrollHeight;
+        updateMetrics();
+      }
+
+      function setWsStatus(mode, text) {
+        wsStatusPill.className = "ws-pill " + mode;
+        wsStatusText.textContent = text;
+      }
+
+      function connectWebSocket() {
+        const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+        const wsUrl = proto + "//" + window.location.host + "/ws";
+        setWsStatus("reconnecting", "Connecting...");
+        killBtn.disabled = true;
+        ws = new WebSocket(wsUrl);
+
+        ws.onopen = function () {
+          wsConnected = true;
+          reconnectDelayMs = 600;
+          setWsStatus("connected", "Live");
+          resetTimeline();
+          applyState(lastServerState, lastServerDetail);
+        };
+
+        ws.onmessage = function (msgEvent) {
+          let data;
+          try {
+            data = JSON.parse(msgEvent.data);
+          } catch (_err) {
+            return;
+          }
+          if (!data || typeof data !== "object") return;
+          if (data.type === "state") {
+            applyState(data.state, data.detail);
+          } else if (data.type === "event") {
+            appendEvent(data.event, data.screenshot_url);
+          }
+        };
+
+        ws.onclose = function () {
+          showDisconnectedState();
+          const delay = reconnectDelayMs;
+          reconnectDelayMs = Math.min(reconnectDelayMs * 1.5, 5000);
+          window.setTimeout(connectWebSocket, delay);
+        };
+
+        ws.onerror = function () {
+          if (ws && ws.readyState !== WebSocket.CLOSED) {
+            ws.close();
+          }
+        };
+      }
+
+      killBtn.addEventListener("click", async function () {
+        if (currentState === "KILLED") return;
+        const confirmed = window.confirm(
+          "KILL AGENT immediately? This triggers the kill switch and cannot be undone for this session."
+        );
+        if (!confirmed) return;
+
+        killBtn.disabled = true;
+        killFeedbackText.textContent = "Sending kill signal...";
+        try {
+          const resp = await fetch("/api/kill", { method: "POST" });
+          if (!resp.ok) {
+            killBtn.disabled = false;
+            killFeedbackText.textContent = "Kill request rejected (" + String(resp.status) + ")";
+            return;
+          }
+          const data = await resp.json();
+          applyState(data.state || "KILLED", data.detail || "Kill switch triggered via monitor.");
+        } catch (_err) {
+          killBtn.disabled = false;
+          killFeedbackText.textContent = "Failed to reach /api/kill";
+        }
+      });
+
+      followLatestBtn.addEventListener("click", function () {
+        followLatest = true;
+        if (latestScreenshotUrl) {
+          showScreenshot(latestScreenshotUrl, latestScreenshotLabel);
+        }
+      });
+
+      pricePer1kInput.addEventListener("input", updateCostEstimate);
+
+      fetch("/api/state")
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (data) {
+          if (data) {
+            applyState(data.state, data.detail);
+          }
+        })
+        .catch(function () {});
+
+      connectWebSocket();
+    })();
+  </script>
+</body>
+</html>

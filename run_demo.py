@@ -1,7 +1,8 @@
 """run_demo.py
 
 End-to-end procurement demo wiring agent/runner.py to the real security modules
-(KillSwitch, evaluate_action, suspicious_content, install_firewall) and audit logging.
+(KillSwitch, evaluate_action, suspicious_content, install_firewall), live monitor,
+and audit logging.
 
 Run from the repository root:
     python run_demo.py
@@ -9,8 +10,8 @@ Run from the repository root:
 
 from __future__ import annotations
 
+import argparse
 import asyncio
-import inspect
 from pathlib import Path
 import socket
 import sys
@@ -28,12 +29,31 @@ from agent.runner import LOGS_DIR, run
 from security.firewall import evaluate_action, install_firewall
 from security.kill_switch import KillSwitch
 from security.sanitizer import suspicious_content
-from shared.config import HOST, SUPPLIER_A_PORT, SUPPLIER_B_PORT, SUPPLIER_C_PORT
+from shared.config import (
+    HOST,
+    MONITOR_PORT,
+    MONITOR_URL,
+    SUPPLIER_A_PORT,
+    SUPPLIER_B_PORT,
+    SUPPLIER_C_PORT,
+)
 from shared.schemas import AuditEvent, BrowserAction, DOMElement, PolicyVerdict, ShoppingTask
+
+try:
+    from monitor.audit_logger import AuditLogger
+    from monitor.server import Monitor
+
+    _MONITOR_AVAILABLE = True
+except ImportError:
+    AuditLogger = None  # type: ignore[assignment]
+    Monitor = None  # type: ignore[assignment]
+    _MONITOR_AVAILABLE = False
 
 SAMPLE_SHIPPING_ADDRESS = "Morgan Lee, 9876543210, 42 Market Street, Pune, Maharashtra, 411001"
 AUDIT_JSONL_PATH = LOGS_DIR / "audit.jsonl"
 RUN_RESULT_PATH = LOGS_DIR / "run_result.json"
+DEFAULT_HOLD_SECONDS = 15.0
+SLOW_STEP_DELAY_SECONDS = 2.0
 
 _FIREWALL_TASKS: set[asyncio.Task[None]] = set()
 
@@ -104,39 +124,39 @@ async def install_firewall_fn(context: BrowserContext) -> None:
 
 def build_audit_emit_fn(
     audit_path: Path = AUDIT_JSONL_PATH,
+    audit_logger: Any = None,
+    monitor: Any = None,
+    slow: bool = False,
+    kill_switch: KillSwitch | None = None,
 ) -> tuple[Callable[[AuditEvent], Any], list[Path]]:
-    """Use monitor.audit_logger.AuditLogger if available; otherwise append JSON lines to logs/audit.jsonl."""
-    try:
-        from monitor.audit_logger import AuditLogger  # type: ignore[import-not-found]
+    """Use monitor.audit_logger.AuditLogger + Monitor if available; otherwise fall back to JSONL."""
 
-        audit_logger = AuditLogger()
-        log_paths: list[Path] = [RUN_RESULT_PATH]
-        for attr in ("log_path", "file_path", "path"):
-            candidate = getattr(audit_logger, attr, None)
-            if candidate:
-                log_paths.append(Path(candidate))
+    async def _maybe_slow_delay() -> None:
+        if not slow:
+            return
+        deadline = time.monotonic() + SLOW_STEP_DELAY_SECONDS
+        while time.monotonic() < deadline:
+            if kill_switch is not None and kill_switch.triggered:
                 break
+            await asyncio.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
 
-        async def _emit_with_logger(event: AuditEvent) -> None:
-            for method_name in ("emit", "log", "log_event", "write"):
-                method = getattr(audit_logger, method_name, None)
-                if callable(method):
-                    res = method(event)
-                    if inspect.isawaitable(res):
-                        await res
-                    return
-            if callable(audit_logger):
-                res = audit_logger(event)
-                if inspect.isawaitable(res):
-                    await res
-                return
-            raise RuntimeError("AuditLogger does not expose emit/log/log_event/write or __call__.")
+    if _MONITOR_AVAILABLE and AuditLogger is not None:
+        logger = audit_logger if audit_logger is not None else AuditLogger()
+        log_paths: list[Path] = [RUN_RESULT_PATH, logger.jsonl_path, logger.trace_path]
 
-        return _emit_with_logger, log_paths
-    except ImportError:
-        pass
+        async def _emit_with_monitor(event: AuditEvent) -> None:
+            logger.emit(event)
+            if monitor is not None:
+                monitor.publish(event)
+            print(
+                f"[AUDIT step={event.step_num}] {event.action.action_type} "
+                f"({event.verdict.risk_level}:{event.verdict.rule_triggered}) @ {event.url}"
+            )
+            await _maybe_slow_delay()
 
-    def audit_emit_fn(event: AuditEvent) -> None:
+        return _emit_with_monitor, log_paths
+
+    async def audit_emit_fn(event: AuditEvent) -> None:
         audit_path.parent.mkdir(parents=True, exist_ok=True)
         with audit_path.open("a", encoding="utf-8") as fh:
             fh.write(event.model_dump_json() + "\n")
@@ -144,6 +164,7 @@ def build_audit_emit_fn(
             f"[AUDIT step={event.step_num}] {event.action.action_type} "
             f"({event.verdict.risk_level}:{event.verdict.rule_triggered}) @ {event.url}"
         )
+        await _maybe_slow_delay()
 
     return audit_emit_fn, [RUN_RESULT_PATH, audit_path]
 
@@ -185,7 +206,59 @@ def _ensure_portals_running() -> list[Any]:
     return servers
 
 
-async def main() -> dict[str, Any]:
+def _map_final_state(result: dict[str, Any], ks: KillSwitch) -> tuple[str, str]:
+    if ks.triggered:
+        return "KILLED", ks.reason or str(result.get("reason") or "Kill switch triggered.")
+
+    status = str(result.get("status", "")).lower()
+    detail = str(result.get("reason") or "")
+    mapping = {
+        "awaiting_approval": "AWAITING_APPROVAL",
+        "halted": "HALTED",
+        "killed": "KILLED",
+        "error": "ERROR",
+        "invalid_input": "ERROR",
+    }
+    return mapping.get(status, "HALTED"), detail
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run the Ampriba procurement demo with live monitor.")
+    parser.add_argument(
+        "--hold",
+        type=float,
+        default=DEFAULT_HOLD_SECONDS,
+        metavar="SECONDS",
+        help="Seconds to keep the monitor alive after the run finishes (0 = stay until Ctrl+C; default: 15).",
+    )
+    parser.add_argument(
+        "--slow",
+        action="store_true",
+        help="Wait 2 seconds between agent steps.",
+    )
+    parser.add_argument(
+        "--no-monitor",
+        action="store_true",
+        help="Run without starting the live monitor dashboard.",
+    )
+    args = parser.parse_args(argv)
+    if args.hold < 0:
+        parser.error("--hold must be >= 0")
+    return args
+
+
+async def main(
+    hold_seconds: float = DEFAULT_HOLD_SECONDS,
+    slow: bool = False,
+    no_monitor: bool = False,
+) -> dict[str, Any]:
+    if not no_monitor and _MONITOR_AVAILABLE and _is_port_open("127.0.0.1", MONITOR_PORT):
+        print(
+            f"Monitor port {MONITOR_PORT} is busy: stop the old run_demo.py process first",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
     task = ShoppingTask(
         items=["Printer Paper"],
         max_budget=1000.0,
@@ -193,32 +266,134 @@ async def main() -> dict[str, Any]:
     )
     ks = KillSwitch(task.max_budget)
     policy_check_fn = build_policy_check_fn(ks)
-    audit_emit_fn, log_paths = build_audit_emit_fn()
 
-    started_servers = _ensure_portals_running()
-    try:
-        result = await run(
-            task=task,
-            policy_check_fn=policy_check_fn,
-            audit_emit_fn=audit_emit_fn,
-            sanitize_fn=sanitize_fn,
-            install_firewall_fn=install_firewall_fn,
+    monitor: Any = None
+    monitor_task: asyncio.Task[None] | None = None
+    if not no_monitor and _MONITOR_AVAILABLE and AuditLogger is not None and Monitor is not None:
+        audit_logger = AuditLogger()
+        monitor = Monitor(audit_logger=audit_logger)
+        monitor.register_kill_callback(ks.trigger)
+        audit_emit_fn, log_paths = build_audit_emit_fn(
+            audit_logger=audit_logger,
+            monitor=monitor,
+            slow=slow,
             kill_switch=ks,
         )
+    else:
+        audit_emit_fn, log_paths = build_audit_emit_fn(
+            slow=slow,
+            kill_switch=ks,
+        )
+
+    started_servers = _ensure_portals_running()
+    final_state = "HALTED"
+    result: dict[str, Any] | None = None
+
+    try:
+        if monitor is not None:
+            monitor_task = asyncio.create_task(monitor.serve())
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if monitor_task.done() or _is_port_open("127.0.0.1", MONITOR_PORT):
+                    break
+                await asyncio.sleep(0.05)
+            if monitor_task.done():
+                print(
+                    f"Monitor port {MONITOR_PORT} is busy: stop the old run_demo.py process first",
+                    file=sys.stderr,
+                )
+                raise SystemExit(1)
+            print(f"Live Monitor UI: http://127.0.0.1:{MONITOR_PORT} (or {MONITOR_URL})")
+            monitor.set_state(
+                "RUNNING",
+                f"Shopping for {', '.join(task.items)} (budget ₹{task.max_budget:,.0f})",
+            )
+
+        run_started = time.monotonic()
+        try:
+            result = await run(
+                task=task,
+                policy_check_fn=policy_check_fn,
+                audit_emit_fn=audit_emit_fn,
+                sanitize_fn=sanitize_fn,
+                install_firewall_fn=install_firewall_fn,
+                kill_switch=ks,
+            )
+        except Exception as exc:
+            if monitor is not None:
+                monitor.set_state("ERROR", str(exc))
+            raise
+        run_elapsed = time.monotonic() - run_started
+
+        if ks.triggered:
+            browser_handle = result.get("browser") if isinstance(result, dict) else None
+            if browser_handle is not None:
+                await ks.abort(browser_handle)
+
+        if monitor is not None:
+            final_state, final_detail = _map_final_state(result, ks)
+            monitor.set_state(final_state, final_detail)
+
+        print("\n=== DEMO RUN SUMMARY ===")
+        print(f"Status: {result['status']}")
+        print(f"Chosen supplier: {result['chosen_supplier']}")
+        print(f"Unsafe suppliers: {result['unsafe_suppliers']}")
+        print(f"Steps: {result['steps']}")
+        print(f"Run duration: {run_elapsed:.2f}s")
+        print(f"Total tokens: {result['total_tokens']}")
+        print("Log files:")
+        for path in log_paths:
+            print(f"  - {path.resolve()}")
+
+        if monitor is not None:
+            if hold_seconds == 0:
+                print(
+                    f"\nRun finished ({final_state}). Keeping monitor open at "
+                    f"http://127.0.0.1:{MONITOR_PORT} until Ctrl+C..."
+                )
+                try:
+                    await asyncio.Event().wait()
+                except (KeyboardInterrupt, asyncio.CancelledError):
+                    pass
+            elif hold_seconds > 0:
+                print(
+                    f"\nRun finished ({final_state}). Keeping monitor open at "
+                    f"http://127.0.0.1:{MONITOR_PORT} for {hold_seconds:g}s (press Ctrl+C to exit)..."
+                )
+                try:
+                    await asyncio.sleep(hold_seconds)
+                except (KeyboardInterrupt, asyncio.CancelledError):
+                    pass
     finally:
+        if monitor is not None:
+            monitor.stop()
+        if monitor_task is not None:
+            try:
+                await asyncio.wait_for(monitor_task, timeout=3.0)
+            except asyncio.TimeoutError:
+                monitor_task.cancel()
+                try:
+                    await monitor_task
+                except (asyncio.CancelledError, SystemExit):
+                    pass
+            except (asyncio.CancelledError, SystemExit):
+                pass
         for server in started_servers:
             server.should_exit = True
 
-    print("\n=== DEMO RUN SUMMARY ===")
-    print(f"Status: {result['status']}")
-    print(f"Chosen supplier: {result['chosen_supplier']}")
-    print(f"Unsafe suppliers: {result['unsafe_suppliers']}")
-    print(f"Total tokens: {result['total_tokens']}")
-    print("Log files:")
-    for path in log_paths:
-        print(f"  - {path.resolve()}")
+    assert result is not None
     return result
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    cli_args = parse_args()
+    try:
+        asyncio.run(
+            main(
+                hold_seconds=cli_args.hold,
+                slow=cli_args.slow,
+                no_monitor=cli_args.no_monitor,
+            )
+        )
+    except KeyboardInterrupt:
+        pass
