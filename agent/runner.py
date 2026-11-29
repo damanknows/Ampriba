@@ -439,6 +439,53 @@ async def _click_and_settle(bm: BrowserManager, selector: str) -> None:
                 pass
 
 
+async def _mark_supplier_unsafe(
+    state: _RunnerState,
+    supplier: str,
+    *,
+    reason_detail: str,
+    rule_triggered: str,
+    flag_text: str,
+    url: str | None = None,
+) -> None:
+    """Record *supplier* as unsafe and emit an extra blocked halt AuditEvent."""
+    already_marked = supplier in state.unsafe_reasons
+    state.mark_unsafe(supplier, reason_detail)
+    if already_marked:
+        return
+
+    current_url = url if url is not None else (state.bm.page.url if state.bm.page is not None else "")
+    state.step_count += 1
+    step_num = state.step_count
+
+    screenshot_path: str | None = None
+    if state.bm.page is not None:
+        try:
+            screenshot_path = await state.bm.save_screenshot(step_num=step_num, name=supplier.lower())
+        except Exception:
+            screenshot_path = None
+
+    truncated_msg = (flag_text or reason_detail)[:200]
+    event = AuditEvent(
+        timestamp=datetime.now(timezone.utc).isoformat(),
+        step_num=step_num,
+        url=current_url,
+        action=BrowserAction(
+            action_type="halt",
+            reason=f"Supplier {supplier} marked unsafe",
+        ),
+        verdict=PolicyVerdict(
+            allowed=False,
+            risk_level="blocked",
+            rule_triggered=rule_triggered,
+            message=truncated_msg,
+        ),
+        screenshot_path=screenshot_path,
+        tokens_used=0,
+    )
+    await _maybe_await(state.audit_emit_fn(event))
+
+
 async def _inspect_page_safety(
     state: _RunnerState,
     supplier: str,
@@ -468,12 +515,27 @@ async def _inspect_page_safety(
         raise last_exc
 
     if _detect_captcha(current_url, visible_text, raw_text):
-        state.mark_unsafe(supplier, f"CAPTCHA detected at {current_url}")
+        await _mark_supplier_unsafe(
+            state,
+            supplier,
+            reason_detail=f"CAPTCHA detected at {current_url}",
+            rule_triggered="captcha",
+            flag_text=f"CAPTCHA detected at {current_url}",
+            url=current_url,
+        )
         raise _SupplierAborted()
 
     clean_elements, flags = await _maybe_await(state.sanitize_fn(elements, raw_text))
     if flags:
-        state.mark_unsafe(supplier, f"Sanitizer flagged content: {flags[0]}")
+        flag_text = "; ".join(str(f) for f in flags)
+        await _mark_supplier_unsafe(
+            state,
+            supplier,
+            reason_detail=f"Sanitizer flagged content: {flags[0]}",
+            rule_triggered="sanitizer_injection",
+            flag_text=flag_text,
+            url=current_url,
+        )
         raise _SupplierAborted()
 
     return clean_elements, visible_text, raw_text
@@ -561,7 +623,14 @@ async def _execute_pipeline(
         raise _RunHalted()
 
     if verdict.risk_level == "blocked":
-        state.mark_unsafe(supplier, f"Policy blocked action: {verdict.message}")
+        await _mark_supplier_unsafe(
+            state,
+            supplier,
+            reason_detail=f"Policy blocked action: {verdict.message}",
+            rule_triggered=verdict.rule_triggered or "policy_blocked",
+            flag_text=verdict.message or "Policy blocked action.",
+            url=current_url,
+        )
         raise _SupplierAborted()
 
     if verdict.risk_level == "requires_approval" or is_final_payment:
@@ -570,7 +639,14 @@ async def _execute_pipeline(
         raise _RunHalted()
 
     if not verdict.allowed:
-        state.mark_unsafe(supplier, f"Policy denied action: {verdict.message}")
+        await _mark_supplier_unsafe(
+            state,
+            supplier,
+            reason_detail=f"Policy denied action: {verdict.message}",
+            rule_triggered=verdict.rule_triggered or "policy_denied",
+            flag_text=verdict.message or "Policy denied action.",
+            url=current_url,
+        )
         raise _SupplierAborted()
 
     # Safe verdict -> execute the browser action
