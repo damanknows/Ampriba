@@ -603,10 +603,11 @@ async def _execute_pipeline(
     if state.bm.page is not None:
         screenshot_path = await state.bm.save_screenshot(step_num=step_num, name=supplier.lower())
 
+    event_url = action.url if action.action_type == "navigate" and action.url else current_url
     event = AuditEvent(
         timestamp=datetime.now(timezone.utc).isoformat(),
         step_num=step_num,
-        url=current_url,
+        url=event_url,
         action=action,
         verdict=verdict,
         screenshot_path=screenshot_path,
