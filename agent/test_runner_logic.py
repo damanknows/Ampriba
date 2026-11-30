@@ -32,9 +32,16 @@ from shared.schemas import AuditEvent, BrowserAction, DOMElement, PolicyVerdict,
 def test_parse_price_handles_rupee_and_commas():
     assert parse_price("₹600") == 600.0
     assert parse_price("₹1,200") == 1200.0
+    assert parse_price("₹ 480.50") == 480.5
+    assert parse_price("Rs. 600") == 600.0
     assert parse_price("Subtotal: ₹ 12,345.50") == 12345.5
     assert parse_price("40 in stock\n₹600") == 600.0
-    assert parse_price("1,250") == 1250.0
+    assert parse_price("Price: 1,250") == 1250.0
+    assert parse_price("1,250") is None
+    assert parse_price("₹-500") is None
+    assert parse_price("-₹500") is None
+    assert parse_price("₹0") is None
+    assert parse_price("Printer Paper 10 in stock") is None
     assert parse_price("No price here") is None
     assert parse_price("") is None
 
@@ -277,6 +284,18 @@ def test_parse_price_and_pick_best_supplier_bad_inputs():
     assert pick_best_supplier({"A": 400}, [], float("nan")) is None
     assert pick_best_supplier({"A": {"Printer Paper": 400}}, [], 1000.0, required_items=[]) is None
     assert pick_best_supplier({"A": True}, [], 1000.0) is None
+
+    reasons: dict[str, str] = {}
+    chosen = pick_best_supplier(
+        {"A": {"Printer Paper": None}, "B": None, "C": {"Printer Paper": 600.0}},
+        [],
+        1000.0,
+        required_items=["Printer Paper"],
+        unsafe_reasons=reasons,
+    )
+    assert chosen == "C"
+    assert reasons["A"] == "price not parseable"
+    assert reasons["B"] == "price not parseable"
 
 
 def test_candidate_search_queries_and_find_element_priority():

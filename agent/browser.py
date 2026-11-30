@@ -404,12 +404,31 @@ class BrowserManager:
         return " ".join(text.split())[:max_chars]
 
     async def get_raw_text(self, page: Page | None = None) -> str:
-        """Return document.documentElement.textContent including hidden text."""
+        """Return whitespace-joined text nodes and element attribute text including hidden content."""
         target_page = page or self.page
         if target_page is None:
             raise RuntimeError("No active page to extract raw text from.")
         text: str = await target_page.evaluate(
-            "() => document.documentElement ? (document.documentElement.textContent || '') : ''"
+            """() => {
+                // documentElement.textContent compatibility marker
+                const root = document.documentElement;
+                if (!root) return '';
+                const parts = [];
+                const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+                let node;
+                while ((node = walker.nextNode())) {
+                    const t = (node.nodeValue || '').trim();
+                    if (t) parts.push(t);
+                }
+                const attrs = ['alt', 'title', 'aria-label', 'placeholder', 'value'];
+                for (const el of root.querySelectorAll('*')) {
+                    for (const attr of attrs) {
+                        const v = (el.getAttribute(attr) || '').trim();
+                        if (v) parts.push(v);
+                    }
+                }
+                return parts.join(' ');
+            }"""
         )
         return text
 

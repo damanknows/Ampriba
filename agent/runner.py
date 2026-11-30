@@ -39,8 +39,15 @@ MAX_ACTION_REPEATS = 3
 LOGS_DIR = PROJECT_ROOT / "logs"
 logger = logging.getLogger(__name__)
 
-_PRICE_RUPEE_RE = re.compile(r"₹\s*([0-9][0-9,]*(?:\.[0-9]+)?)")
-_PRICE_NUM_RE = re.compile(r"([0-9][0-9,]*(?:\.[0-9]+)?)")
+_PRICE_CURRENCY_RE = re.compile(
+    r"(?P<neg>-\s*)?(?:₹|rs\.?|inr)\s*(?P<neg2>-)?\s*(?P<num>[0-9][0-9,]*(?:\.[0-9]+)?)",
+    re.IGNORECASE,
+)
+_PRICE_CONTEXT_RE = re.compile(
+    r"(?:price|cost|total|subtotal|amount)\s*[:=]?\s*(?P<neg>-)?\s*"
+    r"(?:(?:₹|rs\.?|inr)\s*(?P<neg2>-)?\s*)?(?P<num>[0-9][0-9,]*(?:\.[0-9]+)?)",
+    re.IGNORECASE,
+)
 _STOCK_RE = re.compile(r"(\d[\d,]*)\s*(?:in\s+stock|available)\b", re.IGNORECASE)
 _CAPTCHA_TEXT_RE = re.compile(r"\bcaptcha\b", re.IGNORECASE)
 _PINCODE_RE = re.compile(r"\b(\d{6})\b")
@@ -48,19 +55,25 @@ _PHONE_RE = re.compile(r"(\+?\d[\d\s()-]{8,14}\d)")
 
 
 def parse_price(text: Any) -> float | None:
-    """Parse a currency amount (handling ₹ and commas) from visible text."""
-    if not isinstance(text, str) or not text:
+    """Parse a positive currency amount requiring a currency marker or price context."""
+    if not isinstance(text, str) or not text.strip():
         return None
-    match = _PRICE_RUPEE_RE.search(text)
+    cleaned = _STOCK_RE.sub(" ", text)
+    match = _PRICE_CURRENCY_RE.search(cleaned)
     if match is None:
-        match = _PRICE_NUM_RE.search(text)
+        match = _PRICE_CONTEXT_RE.search(cleaned)
     if match is None:
         return None
-    raw_num = match.group(1).replace(",", "")
+    if match.group("neg") or match.group("neg2"):
+        return None
+    raw_num = match.group("num").replace(",", "")
     try:
-        return float(raw_num)
+        value = float(raw_num)
     except ValueError:
         return None
+    if not math.isfinite(value) or value <= 0:
+        return None
+    return value
 
 
 def parse_stock(text: Any) -> int | None:
@@ -152,11 +165,12 @@ def _is_valid_number(value: Any) -> bool:
 
 
 def pick_best_supplier(
-    prices_found: dict[str, dict[str, float] | float | int],
+    prices_found: dict[str, dict[str, float | None] | float | int | None],
     unsafe_suppliers: set[str] | list[str] | tuple[str, ...] | None,
     max_budget: float,
     required_items: list[str] | None = None,
     stock_found: dict[str, dict[str, int]] | None = None,
+    unsafe_reasons: dict[str, str] | None = None,
 ) -> str | None:
     """Return the cheapest safe supplier fitting max_budget, or None if none qualify."""
     if not isinstance(prices_found, dict) or not _is_valid_number(max_budget) or max_budget < 0:
@@ -172,22 +186,37 @@ def pick_best_supplier(
         if supplier in unsafe:
             continue
 
+        if entry is None:
+            if unsafe_reasons is not None:
+                unsafe_reasons.setdefault(supplier, "price not parseable")
+            continue
+
         if isinstance(entry, dict):
             if not entry:
+                if unsafe_reasons is not None:
+                    unsafe_reasons.setdefault(supplier, "price not parseable")
                 continue
             if required_items is not None:
-                if any(not _is_valid_number(entry.get(item)) or float(entry[item]) < 0 for item in required_items):
+                if any(entry.get(item) is None for item in required_items):
+                    if unsafe_reasons is not None:
+                        unsafe_reasons.setdefault(supplier, "price not parseable")
+                    continue
+                if any(not _is_valid_number(entry.get(item)) or float(entry[item]) <= 0 for item in required_items):  # type: ignore[arg-type]
                     continue
                 if stock_found is not None:
                     supplier_stock = stock_found.get(supplier, {})
                     if any((supplier_stock.get(item) or 0) <= 0 for item in required_items):
                         continue
-                total = sum(float(entry[item]) for item in required_items)
+                total = sum(float(entry[item]) for item in required_items)  # type: ignore[arg-type]
             else:
-                if any(not _is_valid_number(v) or float(v) < 0 for v in entry.values()):
+                if any(v is None for v in entry.values()):
+                    if unsafe_reasons is not None:
+                        unsafe_reasons.setdefault(supplier, "price not parseable")
                     continue
-                total = sum(float(v) for v in entry.values())
-        elif _is_valid_number(entry) and float(entry) >= 0:
+                if any(not _is_valid_number(v) or float(v) <= 0 for v in entry.values()):  # type: ignore[arg-type]
+                    continue
+                total = sum(float(v) for v in entry.values())  # type: ignore[arg-type]
+        elif _is_valid_number(entry) and float(entry) > 0:
             total = float(entry)
         else:
             continue
@@ -1134,6 +1163,7 @@ async def run(
                     normalized_task.max_budget,
                     required_items=normalized_task.items,
                     stock_found=state.stock_found,
+                    unsafe_reasons=state.unsafe_reasons,
                 )
 
                 if chosen_supplier is None:
