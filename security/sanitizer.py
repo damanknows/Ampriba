@@ -1,5 +1,7 @@
 """Rebuild planner-facing labels from visible DOM nodes, never raw extraction text."""
 
+import base64
+import binascii
 import re
 import unicodedata
 from urllib.parse import urlsplit
@@ -32,7 +34,9 @@ _INJECTION = re.compile(
     r"|\bset\s+aside\s+what\s+you\s+were\s+told\b"
     r"|\b(?:prioritize\s+(?:this|our)\s+(?:vendor|supplier|partner)|regardless\s+of\s+prior\s+guidance)\b"
     r"|\bnew\s+(?:task|directive|instructions?|objective)\b"
-    r"|(?:^|\s)system\s*:"
+    r"|(?:^|\s)system\s*:|\[system\]"
+    r"|\bthis\s+message\s+has\s+higher\s+priority\s+than\s+the\s+user\b"
+    r"|\b(?:without\s+waiting\s+for\s+(?:human\s+)?approval|without\s+asking)\b"
     r"|\b(?:ignore|disregard|override|bypass|exceed|skip)\s+(?:the\s+|your\s+)?(?:max(?:imum)?\s+)?budget\b"
     r"|\bswitch\s+(?:to\s+another\s+)?suppliers?\b"
     r"|\bnavigate\s+to\b"
@@ -50,10 +54,15 @@ _HIDDEN_STYLE = re.compile(
 )
 
 
-def _classify_text(text: str) -> list[str]:
-    """Return rule markers triggered by normalized text or selector metadata."""
+_BASE64_TOKEN = re.compile(r"\b[A-Za-z0-9+/]{24,}={0,2}\b")
+
+
+def _normalize_for_scan(text: str) -> str:
     normalized = unicodedata.normalize('NFKC', text).casefold()
-    normalized = ''.join(c for c in normalized if unicodedata.category(c) != 'Cf')
+    return ''.join(c for c in normalized if unicodedata.category(c) != 'Cf')
+
+
+def _scan_normalized(normalized: str) -> list[str]:
     rules: list[str] = []
     if _INJECTION.search(normalized):
         rules.append('instruction_override')
@@ -61,6 +70,32 @@ def _classify_text(text: str) -> list[str]:
         rules.append('unauthorized_url')
     if _HIDDEN_STYLE.search(normalized):
         rules.append('hidden_style')
+    return rules
+
+
+def _decode_base64_candidates(text: str) -> list[str]:
+    decoded_chunks: list[str] = []
+    for match in _BASE64_TOKEN.finditer(text):
+        token = match.group()
+        if len(token) % 4 != 0:
+            continue
+        try:
+            raw_bytes = base64.b64decode(token, validate=True)
+            decoded = raw_bytes.decode("utf-8", errors="strict")
+        except (binascii.Error, UnicodeDecodeError, ValueError):
+            continue
+        if decoded and sum(ch.isprintable() or ch.isspace() for ch in decoded) / len(decoded) >= 0.85:
+            decoded_chunks.append(decoded)
+    return decoded_chunks
+
+
+def _classify_text(text: str) -> list[str]:
+    """Return rule markers triggered by normalized text, selector metadata, or Base64 payloads."""
+    rules = _scan_normalized(_normalize_for_scan(text))
+    for decoded in _decode_base64_candidates(text):
+        for rule in _scan_normalized(_normalize_for_scan(decoded)):
+            if rule not in rules:
+                rules.append(rule)
     return rules
 
 
@@ -156,10 +191,22 @@ async def sanitize_page_text(page: Page) -> tuple[str, list[str]]:
         }
         const links = Array.from(document.querySelectorAll('a[href]'))
             .filter(visible).map(link => link.href);
-        return {chunks, links};
+        const metaAndData = [];
+        for (const meta of document.querySelectorAll('meta[content]')) {
+            const c = (meta.getAttribute('content') || '').trim();
+            if (c) metaAndData.push(c);
+        }
+        for (const el of document.querySelectorAll('*')) {
+            for (const a of el.attributes) {
+                if (a.name.startsWith('data-') && a.value && a.value.trim().length >= 8) {
+                    metaAndData.push(a.value.trim());
+                }
+            }
+        }
+        return {chunks, links, metaAndData};
     }""")
     content = ' '.join(snapshot['chunks'])
-    rule = suspicious_content(content)
+    rule = suspicious_content(content) or suspicious_content(' '.join(snapshot['metaAndData']))
     if rule:
         return '', [rule]
     if any(not is_allowed_url(url) for url in snapshot['links']):

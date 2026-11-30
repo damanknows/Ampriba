@@ -228,7 +228,9 @@ GET_VISIBLE_TEXT_JS = """() => {
             if (
                 style.display === 'none' ||
                 style.visibility === 'hidden' ||
-                parseFloat(style.opacity) === 0
+                parseFloat(style.opacity) === 0 ||
+                parseFloat(style.fontSize) === 0 ||
+                style.color === 'transparent'
             ) {
                 return false;
             }
@@ -421,11 +423,17 @@ class BrowserManager:
                     const t = (node.nodeValue || '').trim();
                     if (t) parts.push(t);
                 }
-                const attrs = ['alt', 'title', 'aria-label', 'placeholder', 'value'];
+                const attrs = ['alt', 'title', 'aria-label', 'placeholder', 'value', 'content'];
                 for (const el of root.querySelectorAll('*')) {
                     for (const attr of attrs) {
+                        if (attr === 'content' && el.tagName.toLowerCase() !== 'meta') continue;
                         const v = (el.getAttribute(attr) || '').trim();
                         if (v) parts.push(v);
+                    }
+                    for (const a of el.attributes) {
+                        if (a.name.startsWith('data-') && a.value && a.value.trim().length >= 8) {
+                            parts.push(a.value.trim());
+                        }
                     }
                 }
                 return parts.join(' ');

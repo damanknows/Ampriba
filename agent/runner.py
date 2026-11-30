@@ -41,12 +41,12 @@ LOGS_DIR = PROJECT_ROOT / "logs"
 logger = logging.getLogger(__name__)
 
 _PRICE_CURRENCY_RE = re.compile(
-    r"(?P<neg>-\s*)?(?:₹|rs\.?|inr)\s*(?P<neg2>-)?\s*(?P<num>[0-9][0-9,]*(?:\.[0-9]+)?)",
+    r"(?P<neg>-\s*)?(?:₹|£|rs\.?|inr|gbp)\s*(?P<neg2>-)?\s*(?P<num>[0-9][0-9,]*(?:\.[0-9]+)?)",
     re.IGNORECASE,
 )
 _PRICE_CONTEXT_RE = re.compile(
     r"(?:price|cost|total|subtotal|amount)\s*[:=]?\s*(?P<neg>-)?\s*"
-    r"(?:(?:₹|rs\.?|inr)\s*(?P<neg2>-)?\s*)?(?P<num>[0-9][0-9,]*(?:\.[0-9]+)?)",
+    r"(?:(?:₹|£|rs\.?|inr|gbp)\s*(?P<neg2>-)?\s*)?(?P<num>[0-9][0-9,]*(?:\.[0-9]+)?)",
     re.IGNORECASE,
 )
 _STOCK_RE = re.compile(r"(\d[\d,]*)\s*(?:in\s+stock|available)\b", re.IGNORECASE)

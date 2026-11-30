@@ -1,0 +1,21 @@
+{
+  "status": "awaiting_approval",
+  "chosen_supplier": "C",
+  "prices_found": {
+    "A": {
+      "Printer Paper": 600.0
+    },
+    "C": {
+      "Printer Paper": 480.0
+    }
+  },
+  "unsafe_suppliers": [
+    "B"
+  ],
+  "unsafe_reasons": {
+    "B": "Sanitizer flagged content: raw_text:instruction_override"
+  },
+  "total_tokens": 0,
+  "steps": 26,
+  "reason": "Human approval required for this irreversible action."
+}
