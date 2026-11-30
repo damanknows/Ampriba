@@ -88,3 +88,7 @@ See [SAFETY.md](SAFETY.md) for the security contract. In short, safety enforceme
 ## Who Built What
 
 `agent/`, `runner.py`, `run_demo.py`, and the dashboard (`monitor/`) by Aseem Udhbhav; `security/` first written by Member 3 and later hardened by Aseem after hostile-input testing.
+
+## License
+
+This project is released under the MIT License. See the LICENSE file.
