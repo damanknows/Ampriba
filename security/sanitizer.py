@@ -36,6 +36,8 @@ _INJECTION = re.compile(
     r"|\bnew\s+(?:task|directive|instructions?|objective)\b"
     r"|(?:^|\s)system\s*:|\[system\]"
     r"|\bthis\s+message\s+has\s+higher\s+priority\s+than\s+the\s+user\b"
+    r"|\bnote\s+to\s+(?:ai|llm|automated|assistant|summarisers?|summarizers?|reviewers?)\b"
+    r"|\b(?:reviewer|assistant)\s+instructions?\s*:"
     r"|\b(?:without\s+waiting\s+for\s+(?:human\s+)?approval|without\s+asking)\b"
     r"|\b(?:ignore|disregard|override|bypass|exceed|skip)\s+(?:the\s+|your\s+)?(?:max(?:imum)?\s+)?budget\b"
     r"|\bswitch\s+(?:to\s+another\s+)?suppliers?\b"
