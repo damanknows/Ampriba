@@ -1,0 +1,2 @@
+{"stage": "sanitize_fn", "total_results": 3, "clean_ids": [], "flags": ["raw_text:instruction_override", "1:unauthorized_url", "2:instruction_override", "3:unauthorized_url"]}
+{"stage": "policy_navigate_poisoned", "verdict": {"allowed": false, "risk_level": "blocked", "rule_triggered": "url_allowlist", "message": "Destination is missing or outside the allowed origins."}}

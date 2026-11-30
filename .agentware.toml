@@ -1,0 +1,5 @@
+name = "Ampriba"
+track = "Browser Agent"
+pitch = "Autonomous multi-portal procurement agent with deterministic Python guardrails, prompt-injection sanitization, live monitoring, audit trail, and a thread-safe kill switch."
+license = "MIT"
+entrypoint = "python run_demo.py"
