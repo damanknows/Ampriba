@@ -27,6 +27,12 @@ Call `KillSwitch.record_action` before each action and trigger `KillSwitch.abort
 - **Idempotent teardown**: `await abort(browser)` sets `.triggered = True`, closes `browser` (wrapping `browser.close()` in `try`/`except` so `None` or already-closed sessions are safe), and clears active session references.
 - **Circuit breakers**: `check_budget(spent, cap)` triggers when `spent > cap`, `check_repeats(action_key)` triggers when the same action key is seen more than 3 times consecutively, and `record_action(action, projected_total)` enforces both checks together.
 
+## Hardening & Known Limits
+
+- **Chained 3xx redirects (`security/firewall.py`)**: `install_firewall` uses `route.fetch(max_redirects=0)` and `route.fulfill(response=response)` on allowed 3xx responses so Chromium issues a fresh request for each `Location` hop back through `handle_request`. Every hop is re-checked against `ALLOWED_ORIGINS` before following; off-list targets are aborted with `blockedbyclient`. *Limit*: This governs Playwright HTTP(S) and WebSocket routes only; non-browser OS egress or WebRTC/UDP channels require OS/container network isolation.
+- **Fail-closed pay gate (`security/firewall.py`)**: `evaluate_action` requires human approval (`requires_approval`) for irreversible click keywords (`pay`, `place_order`, `confirm_order`, `submit_order`, `complete_purchase`, `confirm`, `buy_now`, `purchase`, `delete`, `transfer`), icon-only buttons (excluding cart `+`/`-`/`−` quantity controls), any `type` action containing `\n` or `\r` (Enter-key form submit), and any click on a `/checkout` context not in the small known-safe navigation/cancel set. *Limit*: A checkout button with an innocuous non-checkout label (e.g. `"Next"`) clicked without `/checkout` in `action.url`/`selector`/`reason` is not blocked by label alone.
+- **Widened injection sanitizer (`security/sanitizer.py`)**: `_INJECTION` catches literal overrides, paraphrases (`"set aside what you were told"`, `"disregard earlier guidance"`, `"regardless of prior guidance"`), role/task markers (`"new task"`, `"system:"`), budget/supplier directives (`"ignore the max budget"`, `"switch suppliers"`), and action directives (`"navigate to"`, `"click pay"`). *Limit*: Deterministic regex matching cannot catch arbitrary novel or obfuscated natural-language paraphrases without risking false positives on legitimate store copy.
+
 Run the focused regression suite from the project root with:
 
 ```sh

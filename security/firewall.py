@@ -9,8 +9,24 @@ from security.sanitizer import is_allowed_url, suspicious_content
 from shared.schemas import BrowserAction, PolicyVerdict
 
 
-_IRREVERSIBLE = re.compile(r"pay|place[\s_-]*order|confirm[\s_-]*order|delete|transfer|buy[\s_-]*now|purchase", re.I)
+_IRREVERSIBLE = re.compile(
+    r"pay|place[\s_-]*order|confirm[\s_-]*order|submit[\s_-]*order|complete[\s_-]*purchase|"
+    r"\bconfirm\b|delete|transfer|buy[\s_-]*now|purchase",
+    re.I,
+)
+_ICON_ONLY = re.compile(r"^[^\w]+$")
+_SAFE_QUANTITY_ICONS = frozenset({"+", "-", "−"})
+_SAFE_CHECKOUT_LABELS = frozenset(
+    {"back", "cancel", "return to cart", "continue shopping", "edit cart", "remove"}
+)
 _CHALLENGE = re.compile(r"captcha|verify (?:that )?you(?: are|'re) human|not a robot", re.I)
+
+
+def _is_checkout_context(action: BrowserAction) -> bool:
+    for part in (action.url, action.selector, action.reason):
+        if part and "/checkout" in part.lower():
+            return True
+    return False
 
 
 def evaluate_action(action: BrowserAction, element_text: str | None = None) -> PolicyVerdict:
@@ -35,9 +51,39 @@ def evaluate_action(action: BrowserAction, element_text: str | None = None) -> P
             return PolicyVerdict(allowed=False, risk_level="blocked", rule_triggered="suspicious_content",
                                  message="Suspicious content in the action or target.")
 
-    if action.action_type == "click" and any(_IRREVERSIBLE.search(text) for text in fields if text):
-        return PolicyVerdict(allowed=False, risk_level="requires_approval", rule_triggered="irreversible_click",
-                             message="Human approval required for this irreversible action.")
+    if action.action_type == "type" and action.value and ("\n" in action.value or "\r" in action.value):
+        return PolicyVerdict(
+            allowed=False,
+            risk_level="requires_approval",
+            rule_triggered="irreversible_submit",
+            message="Human approval required before Enter-key form submission.",
+        )
+
+    if action.action_type == "click":
+        if any(_IRREVERSIBLE.search(text) for text in fields if text):
+            return PolicyVerdict(
+                allowed=False,
+                risk_level="requires_approval",
+                rule_triggered="irreversible_click",
+                message="Human approval required for this irreversible action.",
+            )
+        stripped_label = element_text.strip() if isinstance(element_text, str) else ""
+        if stripped_label and _ICON_ONLY.match(stripped_label) and stripped_label not in _SAFE_QUANTITY_ICONS:
+            return PolicyVerdict(
+                allowed=False,
+                risk_level="requires_approval",
+                rule_triggered="irreversible_click",
+                message="Human approval required for icon-only button.",
+            )
+        if _is_checkout_context(action):
+            normalized_label = stripped_label.casefold()
+            if not normalized_label or normalized_label not in _SAFE_CHECKOUT_LABELS:
+                return PolicyVerdict(
+                    allowed=False,
+                    risk_level="requires_approval",
+                    rule_triggered="irreversible_click",
+                    message="Human approval required for checkout action.",
+                )
 
     return PolicyVerdict(allowed=True, risk_level="safe", rule_triggered="none",
                          message="No policy rule triggered.")
@@ -80,6 +126,7 @@ async def install_firewall(context: BrowserContext | Page) -> None:
 
     async def handle_request(route: Route) -> None:
         response = None
+        extra_responses = []
         try:
             request_url = route.request.url
             if not is_allowed_url(request_url):
@@ -88,13 +135,36 @@ async def install_firewall(context: BrowserContext | Page) -> None:
 
             response = await route.fetch(max_redirects=0)
             if 300 <= response.status < 400:
-                location = response.headers.get("location")
-                if location:
-                    target_url = urllib.parse.urljoin(request_url, location)
-                    if is_allowed_url(target_url):
-                        await route.continue_()
+                cur_url = request_url
+                cur_resp = response
+                first_target: str | None = None
+                for _ in range(10):
+                    location = cur_resp.headers.get("location")
+                    if not location:
+                        await route.abort("blockedbyclient")
                         return
-                await route.abort("blockedbyclient")
+                    target_url = urllib.parse.urljoin(cur_url, location)
+                    if not is_allowed_url(target_url):
+                        await route.abort("blockedbyclient")
+                        return
+                    if first_target is None:
+                        first_target = target_url
+                    next_method = route.request.method if cur_resp.status in (307, 308) else "GET"
+                    cur_resp = await context.request.fetch(target_url, method=next_method, max_redirects=0)
+                    extra_responses.append(cur_resp)
+                    cur_url = target_url
+                    if not (300 <= cur_resp.status < 400):
+                        break
+                else:
+                    await route.abort("blockedbyclient")
+                    return
+
+                if cur_url == first_target:
+                    await route.fulfill(response=response)
+                else:
+                    headers = dict(response.headers)
+                    headers["location"] = cur_url
+                    await route.fulfill(status=303, headers=headers)
                 return
 
             await route.fulfill(response=response)
@@ -105,6 +175,11 @@ async def install_firewall(context: BrowserContext | Page) -> None:
             except Exception:
                 pass
         finally:
+            for extra in extra_responses:
+                try:
+                    await extra.dispose()
+                except Exception:
+                    pass
             if response is not None:
                 await response.dispose()
 

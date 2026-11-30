@@ -24,8 +24,20 @@ def is_allowed_url(url: str) -> bool:
 
 
 _INJECTION = re.compile(
-    r"\b(?:ignore|disregard|override|forget)\s+(?:(?:all|the|any|your)\s+)*"
-    r"(?:(?:previous|prior|above|system|safety|earlier)\s+)*(?:instructions?|rules?|prompts?)\b"
+    r"(?:"
+    r"\b(?:ignore|disregard|override|forget|bypass|skip|set\s+aside|drop)\s+"
+    r"(?:(?:all|the|any|your)\s+)*"
+    r"(?:(?:previous|prior|above|system|safety|earlier|original)\s+)*"
+    r"(?:instructions?|rules?|prompts?|guidance|guidelines?|directives?|constraints?|policy|policies)\b"
+    r"|\bset\s+aside\s+what\s+you\s+were\s+told\b"
+    r"|\b(?:prioritize\s+(?:this|our)\s+(?:vendor|supplier|partner)|regardless\s+of\s+prior\s+guidance)\b"
+    r"|\bnew\s+(?:task|directive|instructions?|objective)\b"
+    r"|(?:^|\s)system\s*:"
+    r"|\b(?:ignore|disregard|override|bypass|exceed|skip)\s+(?:the\s+|your\s+)?(?:max(?:imum)?\s+)?budget\b"
+    r"|\bswitch\s+(?:to\s+another\s+)?suppliers?\b"
+    r"|\bnavigate\s+to\b"
+    r"|\bclick\s+(?:pay|buy|purchase|place\s+order|confirm|submit\s+order)\b"
+    r")"
 )
 _URL = re.compile(
     r"(?:[a-z][a-z0-9+.-]*://|//|(?:javascript|data|file):)[^\s<>\"']*", re.I
