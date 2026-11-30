@@ -58,11 +58,17 @@ SLOW_STEP_DELAY_SECONDS = 2.0
 _FIREWALL_TASKS: set[asyncio.Task[None]] = set()
 
 
-def build_policy_check_fn(ks: KillSwitch) -> Callable[[BrowserAction, str | None], PolicyVerdict]:
+def build_policy_check_fn(
+    ks: KillSwitch,
+) -> Callable[[BrowserAction, str | None, float | None], PolicyVerdict]:
     """Return a policy check callback enforcing KillSwitch before evaluate_action."""
 
-    def policy_check_fn(action: BrowserAction, target_text: str | None = None) -> PolicyVerdict:
-        allowed_by_switch = ks.record_action(action)
+    def policy_check_fn(
+        action: BrowserAction,
+        target_text: str | None = None,
+        projected_total: float | None = 0.0,
+    ) -> PolicyVerdict:
+        allowed_by_switch = ks.record_action(action, projected_total=projected_total)  # type: ignore[arg-type]
         if not allowed_by_switch:
             return PolicyVerdict(
                 allowed=False,
@@ -98,28 +104,8 @@ def sanitize_fn(
 
 
 async def install_firewall_fn(context: BrowserContext) -> None:
-    """Wrap security.firewall.install_firewall(page) so it covers every page in a BrowserContext."""
-
-    async def _attach(page: Page) -> None:
-        if page.is_closed():
-            return
-        await install_firewall(page)
-
-    def _on_page(page: Page) -> None:
-        async def _safe_attach() -> None:
-            try:
-                await _attach(page)
-            except Exception as exc:
-                if not page.is_closed():
-                    print(f"[FIREWALL WARNING] Failed to attach to new page: {exc}", file=sys.stderr)
-
-        task = asyncio.create_task(_safe_attach())
-        _FIREWALL_TASKS.add(task)
-        task.add_done_callback(_FIREWALL_TASKS.discard)
-
-    context.on("page", _on_page)
-    for existing_page in list(context.pages):
-        await _attach(existing_page)
+    """Install security.firewall.install_firewall once per BrowserContext."""
+    await install_firewall(context)
 
 
 def build_audit_emit_fn(

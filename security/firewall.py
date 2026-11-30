@@ -2,6 +2,7 @@
 
 import re
 import urllib.parse
+import weakref
 
 from playwright.async_api import BrowserContext, Page, Route, WebSocketRoute
 
@@ -110,6 +111,9 @@ async def detect_captcha(page: Page) -> PolicyVerdict:
                          message="No CAPTCHA detected.")
 
 
+_INSTALLED_CONTEXTS: weakref.WeakSet[BrowserContext] = weakref.WeakSet()
+
+
 async def install_firewall(context: BrowserContext | Page) -> None:
     """Install once per fresh context, before navigation, popups, or untrusted code.
 
@@ -123,6 +127,8 @@ async def install_firewall(context: BrowserContext | Page) -> None:
     """
     if isinstance(context, Page):
         context = context.context
+    if context in _INSTALLED_CONTEXTS:
+        return
 
     async def handle_request(route: Route) -> None:
         response = None
@@ -188,6 +194,7 @@ async def install_firewall(context: BrowserContext | Page) -> None:
 
     await context.route_web_socket(re.compile(r".*"), block_socket)
     await context.route("**/*", handle_request)
+    _INSTALLED_CONTEXTS.add(context)
 
 
 install_firewall_fn = install_firewall

@@ -31,6 +31,7 @@ from pydantic import ValidationError
 from agent.browser import BrowserManager
 from agent.planner import next_action
 from agent.stubs import fake_sanitize
+from security.firewall import detect_captcha as firewall_detect_captcha
 from shared.config import SUPPLIER_URLS
 from shared.schemas import AuditEvent, BrowserAction, DOMElement, PolicyVerdict, ShoppingTask
 
@@ -350,6 +351,7 @@ class _RunnerState:
     prices_found: dict[str, dict[str, float]] = field(default_factory=dict)
     stock_found: dict[str, dict[str, int]] = field(default_factory=dict)
     matched_queries: dict[str, dict[str, str]] = field(default_factory=dict)
+    projected_total: float | None = 0.0
     terminal_status: str | None = None
     terminal_reason: str = ""
 
@@ -554,6 +556,19 @@ async def _inspect_page_safety(
         )
         raise _SupplierAborted()
 
+    if state.bm.page is not None and hasattr(state.bm.page, "frames"):
+        captcha_verdict = await firewall_detect_captcha(state.bm.page)
+        if not captcha_verdict.allowed or captcha_verdict.risk_level == "blocked":
+            await _mark_supplier_unsafe(
+                state,
+                supplier,
+                reason_detail=captcha_verdict.message or f"CAPTCHA detected at {current_url}",
+                rule_triggered=captcha_verdict.rule_triggered or "captcha",
+                flag_text=captcha_verdict.message or f"CAPTCHA detected at {current_url}",
+                url=current_url,
+            )
+            raise _SupplierAborted()
+
     clean_elements, flags = await _maybe_await(state.sanitize_fn(elements, raw_text))
     if flags:
         flag_text = "; ".join(str(f) for f in flags)
@@ -568,6 +583,28 @@ async def _inspect_page_safety(
         raise _SupplierAborted()
 
     return clean_elements, visible_text, raw_text
+
+
+async def _read_live_element_text(page: Any, selector: str) -> str | None:
+    """Re-read the target element's current rendered text directly from the live DOM."""
+    if page is None or not selector or not hasattr(page, "evaluate"):
+        return None
+    try:
+        text = await page.evaluate(
+            """sel => {
+                const el = document.querySelector(sel);
+                if (!el) return null;
+                const tag = el.tagName ? el.tagName.toLowerCase() : '';
+                if (tag === 'input' || tag === 'textarea') {
+                    return (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.value || '').trim();
+                }
+                return (el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('title') || el.value || '').trim();
+            }""",
+            selector,
+        )
+        return str(text) if text is not None else None
+    except Exception:
+        return None
 
 
 async def _execute_pipeline(
@@ -594,6 +631,8 @@ async def _execute_pipeline(
         raise _RunHalted()
 
     current_url = state.bm.page.url if state.bm.page is not None else ""
+    if action.action_type in {"click", "type"} and not action.url and current_url:
+        action.url = current_url
     sig = (
         supplier,
         current_url,
@@ -611,7 +650,7 @@ async def _execute_pipeline(
     # Extract elements & raw text and run CAPTCHA + sanitize checks on the current page.
     clean_elements, _, _ = await _inspect_page_safety(state, supplier)
 
-    # Refresh target_text from live extracted elements if possible
+    # Refresh target_text from live extracted elements, then re-read live DOM right before policy check
     resolved_target_text = target_text
     if action.element_id is not None:
         live_el = next((el for el in clean_elements if el.id == action.element_id), None)
@@ -622,12 +661,27 @@ async def _execute_pipeline(
         if live_el is not None:
             resolved_target_text = live_el.text
 
+    if action.action_type in {"click", "type"}:
+        if not action.url and current_url:
+            action.url = current_url
+        if action.selector:
+            live_text = await _read_live_element_text(state.bm.page, action.selector)
+            if live_text is not None:
+                resolved_target_text = live_text
+
     state.step_count += 1
     step_num = state.step_count
 
-    verdict: PolicyVerdict = await _maybe_await(
-        state.policy_check_fn(action, resolved_target_text)
+    policy_sig = inspect.signature(state.policy_check_fn)
+    accepts_projected = "projected_total" in policy_sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in policy_sig.parameters.values()
     )
+    if accepts_projected:
+        verdict = await _maybe_await(
+            state.policy_check_fn(action, resolved_target_text, projected_total=state.projected_total)
+        )
+    else:
+        verdict = await _maybe_await(state.policy_check_fn(action, resolved_target_text))
     screenshot_path: str | None = None
     if state.bm.page is not None:
         screenshot_path = await state.bm.save_screenshot(step_num=step_num, name=supplier.lower())
@@ -904,6 +958,11 @@ async def _phase3_4_checkout(state: _RunnerState, supplier: str) -> None:
                 clean_elements, _, _ = await _inspect_page_safety(state, supplier)
                 add_btn = _pick_add_to_cart_button(clean_elements, item, query)
                 if add_btn is not None:
+                    item_price = state.prices_found.get(supplier, {}).get(item)
+                    if not _is_valid_number(item_price) or float(item_price) <= 0:  # type: ignore[arg-type]
+                        state.projected_total = None
+                    elif state.projected_total is not None:
+                        state.projected_total = float(state.projected_total) + float(item_price)
                     await _execute_pipeline(
                         state,
                         supplier,

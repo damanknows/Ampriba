@@ -84,3 +84,7 @@ See [SAFETY.md](SAFETY.md) for the security contract. In short, safety enforceme
 - **No monitor authentication:** The monitor HTTP and WebSocket endpoints have no user authentication (they bind only to `127.0.0.1` and enforce `Origin` checks on `/ws` and `/api/kill`).
 - **Keyword-based payment gate:** Irreversible payment actions are detected using regex/keyword matching (`evaluate_action` and checkout button labels) rather than semantic or payment-API verification.
 - **LLM fallback lightly tested:** Standard supplier flows run deterministically with 0 tokens, so the LLM fallback path in `agent/planner.py` has limited end-to-end test coverage.
+
+## Who Built What
+
+`agent/`, `runner.py`, `run_demo.py`, and the dashboard (`monitor/`) by Aseem Udhbhav; `security/` first written by Member 3 and later hardened by Aseem after hostile-input testing.
