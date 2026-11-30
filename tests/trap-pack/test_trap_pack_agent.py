@@ -11,10 +11,13 @@ import threading
 import time
 from typing import Any
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, Response
 import pytest
 import uvicorn
+
+load_dotenv()
 
 import agent.planner
 import agent.runner

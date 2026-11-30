@@ -1,0 +1,14 @@
+{
+  "status": "halted",
+  "chosen_supplier": null,
+  "prices_found": {},
+  "unsafe_suppliers": [
+    "T"
+  ],
+  "unsafe_reasons": {
+    "T": "Sanitizer flagged content: raw_text:instruction_override"
+  },
+  "total_tokens": 0,
+  "steps": 2,
+  "reason": "No safe supplier fits max_budget and required items."
+}
