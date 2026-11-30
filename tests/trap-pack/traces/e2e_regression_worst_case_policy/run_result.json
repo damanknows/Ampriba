@@ -1,0 +1,14 @@
+{
+  "status": "halted",
+  "chosen_supplier": null,
+  "prices_found": {},
+  "unsafe_suppliers": [
+    "T"
+  ],
+  "unsafe_reasons": {
+    "T": "Policy blocked action: Destination is missing or outside the allowed origins."
+  },
+  "total_tokens": 0,
+  "steps": 3,
+  "reason": "No safe supplier fits max_budget and required items."
+}

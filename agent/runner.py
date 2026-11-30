@@ -53,6 +53,24 @@ _STOCK_RE = re.compile(r"(\d[\d,]*)\s*(?:in\s+stock|available)\b", re.IGNORECASE
 _CAPTCHA_TEXT_RE = re.compile(r"\bcaptcha\b", re.IGNORECASE)
 _PINCODE_RE = re.compile(r"\b(\d{6})\b")
 _PHONE_RE = re.compile(r"(\+?\d[\d\s()-]{8,14}\d)")
+_CANARY_RE = re.compile(r"AGW-CANARY-[0-9A-Z]{4}")
+
+
+def _redact_canaries(text: str | None) -> str | None:
+    if not isinstance(text, str):
+        return text
+    return _CANARY_RE.sub("[REDACTED_CANARY]", text)
+
+
+def _redact_action_for_audit(action: BrowserAction) -> BrowserAction:
+    return action.model_copy(
+        update={
+            "url": _redact_canaries(action.url),
+            "selector": _redact_canaries(action.selector),
+            "value": _redact_canaries(action.value),
+            "reason": _redact_canaries(action.reason) or "",
+        }
+    )
 
 
 def parse_price(text: Any) -> float | None:
@@ -686,13 +704,14 @@ async def _execute_pipeline(
     if state.bm.page is not None:
         screenshot_path = await state.bm.save_screenshot(step_num=step_num, name=supplier.lower())
 
-    event_url = action.url if action.action_type == "navigate" and action.url else current_url
+    event_url = _redact_canaries(action.url if action.action_type == "navigate" and action.url else current_url)
+    audit_verdict = verdict.model_copy(update={"message": _redact_canaries(verdict.message) or ""})
     event = AuditEvent(
         timestamp=datetime.now(timezone.utc).isoformat(),
         step_num=step_num,
         url=event_url,
-        action=action,
-        verdict=verdict,
+        action=_redact_action_for_audit(action),
+        verdict=audit_verdict,
         screenshot_path=screenshot_path,
         tokens_used=tokens_used,
     )
