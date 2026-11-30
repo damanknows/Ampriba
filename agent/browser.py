@@ -354,6 +354,7 @@ class BrowserManager:
         context_options: dict[str, Any] = {
             "viewport": self.viewport,
             "ignore_https_errors": True,
+            "service_workers": "block",
         }
         if self.user_agent:
             context_options["user_agent"] = self.user_agent

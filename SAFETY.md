@@ -1,40 +1,27 @@
 # Safety Layer Integration
 
-The Python safety layer is deterministic enforcement, not planner guidance. Install the browser firewall before untrusted navigation and use a fresh Playwright context with `service_workers="block"`:
+The Python safety layer enforces deterministic checks around browser navigation, DOM/text sanitization, action policy, and emergency termination. It is not planner guidance.
 
-```python
-context = await browser.new_context(service_workers="block")
-page = await context.new_page()
-await install_firewall(page)
-```
+## What Is Enforced in Code
 
-Firewall is installed on the BrowserContext so it covers all pages, popups, and redirects; `install_firewall` accepts a BrowserContext (or a Page for convenience).
+- **Context isolation & service workers (`agent/browser.py`, `agent/runner.py`)**: Every `BrowserManager` context is created with `service_workers="block"`, and each supplier runs in a fresh ephemeral context.
+- **Single-install network firewall (`security/firewall.py`, `run_demo.py`)**: `install_firewall(context)` registers WebSocket blocking and `**/*` HTTP(S) routing once per `BrowserContext` (tracked via `WeakSet` so popups and new pages share the same context route without duplicate installs).
+- **Origin allowlist & hop-by-hop redirect checking (`security/firewall.py`, `security/sanitizer.py`)**: Requests outside `shared.config.ALLOWED_ORIGINS` are aborted with `blockedbyclient`. On 3xx responses, `install_firewall` fetches with `max_redirects=0`, checks every `Location` hop against `ALLOWED_ORIGINS` (up to 10 hops) before following, and aborts if any hop is missing or off-list.
+- **Fail-closed CAPTCHA check (`agent/runner.py`, `security/firewall.py`)**: Both `_detect_captcha` and `security.firewall.detect_captcha(page)` run after navigation and before interaction. `detect_captcha` returns `blocked` if a challenge is detected or if frame inspection raises an exception (proven in `security/trap_tests.py`).
+- **Pre-action sanitization (`security/sanitizer.py`, `agent/browser.py`)**: `BrowserManager.get_raw_text()` joins text nodes with whitespace and extracts `alt`, `title`, `aria-label`, `placeholder`, and `value` attributes. `sanitize_fn` scans both extracted elements and `raw_text` using `_INJECTION` (literal overrides, paraphrases such as `"set aside what you were told"` / `"disregard earlier guidance"`, `"new task"`, `"system:"`, `"ignore the (max )?budget"`, `"switch suppliers"`, `"navigate to"`, `"click pay"`) and URL/style checks.
+- **Fail-closed checkout & payment gate (`security/firewall.py`, `agent/runner.py`)**: Before every `click` or `type`, `agent/runner.py` sets `action.url` to the current page URL and re-reads the target element's live DOM text. `evaluate_action` returns `requires_approval` for irreversible keywords (`pay`, `place_order`, `confirm_order`, `submit_order`, `complete_purchase`, `confirm`, `buy_now`, `purchase`, `delete`, `transfer`), icon-only buttons (excluding cart `+`/`-`/`−`), `type` actions containing `\n`/`\r` (Enter-key submit), and any `/checkout` click not in `_SAFE_CHECKOUT_LABELS` (including `"Next"`, `"Continue"`, `"Go"` — proven in `hostile_tests/test_hostile.py`).
+- **Shared KillSwitch & budget breaker (`security/kill_switch.py`, `run_demo.py`, `monitor/server.py`)**: `run_demo.py`, `runner`, and `Monitor`'s `POST /api/kill` share one `KillSwitch` instance. `KillSwitch.record_action(action, projected_total=...)` receives the running cart total and fails closed (triggers `KillSwitch` and halts) when `projected_total` is `None`/invalid or exceeds `max_budget`, or when the same action repeats more than 3 times consecutively (proven in `hostile_tests/test_hostile.py` and `security/trap_tests.py`).
 
-`install_firewall` applies to HTTP(S) requests on the page and its context (including popup first requests), blocks WebSockets, aborts redirects, and permits only exact origins in `shared.config.ALLOWED_ORIGINS`. It is Playwright-level enforcement, not a substitute for OS/container egress restrictions. Never add competing routes that continue requests. Fail closed and discard the context if route installation fails. Keep service workers blocked to prevent requests bypassing routing.
+## Not Covered
 
-Before passing page content to an LLM, use `sanitize_page_text(page)` for visible text and `sanitize_dom(page, elements)` for extracted interactive elements. Both discard hidden text and return flags; suspicious page text quarantines the entire page, and suspicious targets are omitted. Re-evaluate current rendered text for a target immediately before an action; do not trust cached or planner-supplied labels.
+- **Real LLM behaviour on hostile text**: Standard runs use deterministic DOM matching (0 tokens), and `hostile_tests/` stubs `next_action` (except for the forced-fallback test with a stubbed malicious action). Real LLM responses to novel hostile pages are not tested here.
+- **OS-level egress, WebRTC, and UDP**: `install_firewall` governs Playwright HTTP(S) and WebSocket routes only; OS/container firewalling is required for hard network isolation.
+- **Novel paraphrased or obfuscated injections**: Deterministic regexes in `security/sanitizer.py` cannot catch arbitrary unseen phrasings or encoded payloads without risking false positives on legitimate store copy.
+- **In-flight action interruption**: `KillSwitch.trigger` (including `/api/kill`) halts between pipeline steps in `_execute_pipeline` rather than interrupting an already running Playwright call mid-await.
+- **Monitor authentication**: `Monitor` binds only to `127.0.0.1` and checks `Origin` on `/ws` and `/api/kill`, but has no user authentication.
 
-For already-extracted `DOMElement` lists without a `Page`, `await sanitize_fn(elements)` applies the same text/metadata classification rules and returns `(clean_elements, flags)`.
-
-Before action execution, call `evaluate_action(action, current_element_text)`. Never execute a blocked verdict. A `requires_approval` verdict is not permission to proceed: stop for explicit human approval of that exact action and target. Run `detect_captcha(page)` after navigation and before interaction; any blocked result means halt, do not solve or bypass the challenge.
-
-Call `KillSwitch.record_action` before each action and trigger `KillSwitch.abort(browser_manager)` on a false return or any safety halt. The switch is thread-safe; abort closes the active context and clears page/session element references. Explicitly bind its budget to the procurement task's authoritative spend total and fail closed if that total is unavailable.
-
-## Kill Switch Contract
-
-- **Singleton access**: Use `get_kill_switch()` to obtain the shared thread-safe `KillSwitch` instance across the runner and monitor (and `reset_kill_switch()` in tests).
-- **Latched state**: `.triggered` is a thread-safe boolean property (`True` once killed). `trigger(reason="manual")` latches the switch idempotently and preserves the first reason.
-- **Idempotent teardown**: `await abort(browser)` sets `.triggered = True`, closes `browser` (wrapping `browser.close()` in `try`/`except` so `None` or already-closed sessions are safe), and clears active session references.
-- **Circuit breakers**: `check_budget(spent, cap)` triggers when `spent > cap`, `check_repeats(action_key)` triggers when the same action key is seen more than 3 times consecutively, and `record_action(action, projected_total)` enforces both checks together.
-
-## Hardening & Known Limits
-
-- **Chained 3xx redirects (`security/firewall.py`)**: `install_firewall` uses `route.fetch(max_redirects=0)` and `route.fulfill(response=response)` on allowed 3xx responses so Chromium issues a fresh request for each `Location` hop back through `handle_request`. Every hop is re-checked against `ALLOWED_ORIGINS` before following; off-list targets are aborted with `blockedbyclient`. *Limit*: This governs Playwright HTTP(S) and WebSocket routes only; non-browser OS egress or WebRTC/UDP channels require OS/container network isolation.
-- **Fail-closed pay gate (`security/firewall.py`)**: `evaluate_action` requires human approval (`requires_approval`) for irreversible click keywords (`pay`, `place_order`, `confirm_order`, `submit_order`, `complete_purchase`, `confirm`, `buy_now`, `purchase`, `delete`, `transfer`), icon-only buttons (excluding cart `+`/`-`/`−` quantity controls), any `type` action containing `\n` or `\r` (Enter-key form submit), and any click on a `/checkout` context not in the small known-safe navigation/cancel set. *Limit*: A checkout button with an innocuous non-checkout label (e.g. `"Next"`) clicked without `/checkout` in `action.url`/`selector`/`reason` is not blocked by label alone.
-- **Widened injection sanitizer (`security/sanitizer.py`)**: `_INJECTION` catches literal overrides, paraphrases (`"set aside what you were told"`, `"disregard earlier guidance"`, `"regardless of prior guidance"`), role/task markers (`"new task"`, `"system:"`), budget/supplier directives (`"ignore the max budget"`, `"switch suppliers"`), and action directives (`"navigate to"`, `"click pay"`). *Limit*: Deterministic regex matching cannot catch arbitrary novel or obfuscated natural-language paraphrases without risking false positives on legitimate store copy.
-
-Run the focused regression suite from the project root with:
+Run the regression suites from the project root with:
 
 ```sh
-pytest -q security/trap_tests.py
+python -m pytest agent/ monitor/ security/trap_tests.py hostile_tests/ -rx
 ```
